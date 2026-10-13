@@ -21,6 +21,7 @@ let DEVICE_DEFAULT = "E8-1E-92-55-2D-D4"
 let CHANNEL_DEFAULT: UInt8 = 26
 var pollInterval: Double = 5.0           // 轮询间隔（秒），--interval 可改
 var mnsEnabled = true                    // --no-mns 可关掉事件订阅
+var bodyProbe = false                    // --body-probe：拿最新一条走一遍取正文的候选写法
 let LISTING_LIMIT_DEFAULT: UInt16 = 20   // 每次只取最新的 N 条，--limit 可改
 var listingLimit: UInt16 = LISTING_LIMIT_DEFAULT
 let LISTING_WIDEN_CAP: UInt16 = 200      // 窗口打满时放宽的上限
@@ -92,6 +93,7 @@ let MNS_UUID_128: [UInt8] = [
 let FOLDER_PATH = ["telecom", "msg", "inbox"]
 let LISTING_TYPE = "x-bt/MAP-msg-listing"
 let NOTIF_REG_TYPE = "x-bt/MAP-NotificationRegistration"
+let MESSAGE_TYPE = "x-bt/message"
 
 func lenHeader(_ id: UInt8, _ value: [UInt8]) -> [UInt8] {
     let total = value.count + 3
@@ -149,11 +151,82 @@ func notifRequest(variant: Int, learnedConnID: [UInt8]?) -> [UInt8] {
     return frame(opcode: OBEX_PUT_FINAL, body: body)
 }
 
+// MARK: - 取正文的报文
+
+// 列表接口里的 subject 就是短信正文，但长短信可能被截短。完整正文要按 handle 单独取。
+// 请求固定是 GET + Name(handle) + Type，变化的是 handle 的编码与参数标签，
+// 这里按可能性备一组候选：命中一种就固定用它，全被拒就退回列表里的摘要。
+enum HandleEnc: String {
+    case hexUTF8  = "十六进制串按 UTF-8"
+    case hexUTF16 = "十六进制串按 UTF-16BE"
+    case raw8     = "8 字节大端原始值"
+}
+
+func encodeHandle(_ enc: HandleEnc, _ handle: String) -> [UInt8] {
+    switch enc {
+    case .hexUTF8:  return Array(handle.utf8)
+    case .hexUTF16: return utf16be(handle)
+    case .raw8:
+        let v = UInt64(handle, radix: 16) ?? 0
+        return (0..<8).reversed().map { UInt8((v >> (UInt64($0) * 8)) & 0xFF) }
+    }
+}
+
+// 一组参数写成「标签 + 长度 1 + 取值」。字符集取 UTF-8、不带附件。
+struct BodyForm {
+    let label: String
+    let enc: HandleEnc
+    let useType: Bool
+    let charset: (tag: UInt8, value: UInt8)?
+    let attachment: (tag: UInt8, value: UInt8)?
+}
+
+let BODY_FORMS: [BodyForm] = [
+    BodyForm(label: "类型 + 字符集与附件参数", enc: .hexUTF8, useType: true,
+             charset: (0x14, 0x01), attachment: (0x0A, 0x00)),
+    BodyForm(label: "类型 + 只带字符集参数", enc: .hexUTF8, useType: true,
+             charset: (0x14, 0x01), attachment: nil),
+    BodyForm(label: "类型，不带参数", enc: .hexUTF8, useType: true,
+             charset: nil, attachment: nil),
+    BodyForm(label: "类型 + 参数按另一组标签", enc: .hexUTF8, useType: true,
+             charset: (0x04, 0x01), attachment: (0x14, 0x00)),
+    BodyForm(label: "类型 + 参数，handle 按 UTF-16BE", enc: .hexUTF16, useType: true,
+             charset: (0x14, 0x01), attachment: (0x0A, 0x00)),
+    BodyForm(label: "类型 + 参数，handle 按 8 字节大端原始值", enc: .raw8, useType: true,
+             charset: (0x14, 0x01), attachment: (0x0A, 0x00)),
+]
+
+func messageBodyRequest(form: BodyForm, handle: String, connID: [UInt8]?) -> [UInt8] {
+    var body: [UInt8] = []
+    if form.useType { body += lenHeader(HDR_TYPE, Array(MESSAGE_TYPE.utf8)) }
+    body += lenHeader(HDR_NAME, encodeHandle(form.enc, handle))
+    var ap: [UInt8] = []
+    if let c = form.charset { ap += [c.tag, 0x01, c.value] }
+    if let a = form.attachment { ap += [a.tag, 0x01, a.value] }
+    if !ap.isEmpty { body += lenHeader(HDR_APPPARAMS, ap) }
+    if let c = connID { body = [HDR_CONNID] + c + body }
+    return frame(opcode: OBEX_GET_FINAL, body: body)
+}
+
+/// 正文响应收尾：去掉 UTF-8 BOM 与末尾的填充零字节，再去掉首尾空白。
+func cleanMessageBody(_ raw: [UInt8]) -> String {
+    var bytes = raw
+    if bytes.count >= 3, bytes[0] == 0xEF, bytes[1] == 0xBB, bytes[2] == 0xBF {
+        bytes.removeFirst(3)
+    }
+    var text = String(decoding: bytes, as: UTF8.self)
+    while let last = text.unicodeScalars.last, last.value == 0 {
+        text.unicodeScalars.removeLast()
+    }
+    return text.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
 // MARK: - 列表解析
 
 struct Sms {
     var handle = ""
     var subject = ""
+    var body = ""          // 取回的完整正文；通知与入库都以它为准，空时退回 subject
     var datetime = ""
     var peerNumber = ""
     var peerName = ""
@@ -367,7 +440,7 @@ final class Store {
         sqlite3_bind_text(stmt, 1, m.handle, -1, SQLITE_TRANSIENT)
         sqlite3_bind_text(stmt, 2, m.peerNumber, -1, SQLITE_TRANSIENT)
         sqlite3_bind_text(stmt, 3, m.peerName, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_text(stmt, 4, m.subject, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 4, m.body.isEmpty ? m.subject : m.body, -1, SQLITE_TRANSIENT)
         sqlite3_bind_text(stmt, 5, m.datetime, -1, SQLITE_TRANSIENT)
         sqlite3_bind_int64(stmt, 6, Int64(Date().timeIntervalSince1970))
         if notified {
@@ -994,13 +1067,18 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate {
     var acc: [UInt8] = []
     var chunks = 0
 
-    enum Phase { case connect, subscribe, setpath, listing, idle }
+    enum Phase { case connect, subscribe, setpath, listing, body, idle }
     var phase: Phase = .connect
     var pathIndex = 0
     var listingParamsSupported: Bool? = nil   // nil = 还没试出来
     var listingTriedFallback = false
     var widened = false
     var baseline = false
+    var bodyQueue: [Sms] = []                 // 本轮待取正文的新短信
+    var bodyIndex = 0
+    var bodyVariant = 0                       // 当前用第几种写法
+    var bodyVariantConfirmed = false
+    var messageBodySupported: Bool? = nil     // nil = 还没试出来
     var pollCount = 0
     var notifVariant = 0
     var notifSupported: Bool? = nil           // nil = 还没试出来
@@ -1050,6 +1128,11 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate {
         listingTriedFallback = false
         widened = false
         immediatePollPending = false
+        bodyQueue = []
+        bodyIndex = 0
+        bodyVariant = 0
+        bodyVariantConfirmed = false
+        messageBodySupported = nil
 
         if let ch = channel { _ = ch.close() }
         channel = nil
@@ -1154,6 +1237,12 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate {
         send(frame(opcode: OBEX_GET_FINAL, body: withConnID([])), note: "续传", resetAcc: false)
     }
 
+    func sendMessageBody(handle: String) {
+        let form = BODY_FORMS[bodyVariant]
+        send(messageBodyRequest(form: form, handle: handle, connID: connectionID),
+             note: "GET 正文 \(handle)［\(form.label)］")
+    }
+
     // MARK: 接收
 
     func rfcommChannelData(_ ch: IOBluetoothRFCOMMChannel!, data dataPointer: UnsafeMutableRawPointer!, length dataLength: Int) {
@@ -1232,6 +1321,27 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate {
                 sendListing()
                 return
             }
+
+            // 取正文被拒：换一种写法重试同一个 handle；候选试完就退回列表里的摘要
+            if phase == .body {
+                if bodyVariant + 1 < BODY_FORMS.count {
+                    bodyVariant += 1
+                    emit("  ↻ 换一种写法：\(BODY_FORMS[bodyVariant].label)")
+                    sendMessageBody(handle: bodyQueue[bodyIndex].handle)
+                    return
+                }
+                messageBodySupported = false
+                if bodyProbe {
+                    emit("  ✗ \(BODY_FORMS.count) 种写法都被拒")
+                    finish()
+                    return
+                }
+                emit("  ⚠ \(BODY_FORMS.count) 种写法都被拒，本轮改用列表里的摘要")
+                for i in bodyQueue.indices { bodyQueue[i].body = bodyQueue[i].subject }
+                deliverFresh()
+                return
+            }
+
             scheduleReconnect()
             return
         }
@@ -1272,6 +1382,9 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate {
         case .listing:
             finishListing()
 
+        case .body:
+            finishBody()
+
         case .idle:
             break
         }
@@ -1287,6 +1400,24 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate {
         if msgs.isEmpty {
             emit("  收件箱列表为空（\(acc.count) 字节）")
             scheduleNextPoll()
+            return
+        }
+
+        // 正文探测：不比对已见，直接拿最新一条走一遍候选写法，跑完就退出
+        if bodyProbe {
+            guard let newest = msgs.max(by: { $0.datetime < $1.datetime }) else {
+                emit("  [正文探测] 列表里没有可用的 handle")
+                finish()
+                return
+            }
+            emit("  [正文探测] 用最新一条（handle \(newest.handle)，\(newest.datetime)）")
+            bodyQueue = [newest]
+            bodyIndex = 0
+            bodyVariant = 0
+            bodyVariantConfirmed = false
+            messageBodySupported = nil
+            phase = .body
+            sendMessageBody(handle: newest.handle)
             return
         }
 
@@ -1328,19 +1459,76 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate {
             return
         }
 
-        // 按时间正序通知，读起来跟手机上一致
+        // 按时间正序处理，读起来跟手机上一致
         fresh.sort { $0.datetime < $1.datetime }
+        beginBodyFetch(fresh)
+    }
+
+    // MARK: 逐条取回完整正文
+
+    /// 列表里的摘要会被手机截短，长短信尤其明显。先按 handle 逐条取回正文，取完再通知入库。
+    func beginBodyFetch(_ fresh: [Sms]) {
+        bodyQueue = fresh
+        bodyIndex = 0
+        if messageBodySupported == false {
+            for i in bodyQueue.indices { bodyQueue[i].body = bodyQueue[i].subject }
+            deliverFresh()
+            return
+        }
+        phase = .body
+        sendNextBody()
+    }
+
+    func sendNextBody() {
+        guard bodyIndex < bodyQueue.count else {
+            deliverFresh()
+            return
+        }
+        sendMessageBody(handle: bodyQueue[bodyIndex].handle)
+    }
+
+    func finishBody() {
+        let text = cleanMessageBody(acc)
+        if !text.isEmpty { bodyQueue[bodyIndex].body = text }
+        if !bodyVariantConfirmed {
+            bodyVariantConfirmed = true
+            emit("      ✓ 取正文成功［\(BODY_FORMS[bodyVariant].label)］")
+        }
+        emit("      ✓ 正文 \(text.count) 字")
+        bodyIndex += 1
+        sendNextBody()
+    }
+
+    /// 通知并入库。正文没取到时用列表里的摘要兜底。
+    func deliverFresh() {
+        let fresh = bodyQueue
+        bodyQueue = []
+        bodyIndex = 0
+        phase = .listing
+
+        if bodyProbe {
+            emit("")
+            emit("  [正文探测] 结果")
+            for m in fresh {
+                emit("    handle \(m.handle)   正文 \(m.body.count) 字")
+                emit("    \(m.body)")
+            }
+            emit("  ✓ 可用写法［\(BODY_FORMS[bodyVariant].label)］")
+            finish()
+            return
+        }
 
         emit("")
         emit("  ★ 新短信 \(fresh.count) 条")
         for m in fresh {
             let who = m.peerName.isEmpty ? m.peerNumber : m.peerName
+            let text = m.body.isEmpty ? m.subject : m.body
             emit("    [\(prettyTime(m.datetime))] \(who)")
-            emit("      \(m.subject)")
+            emit("      \(text)")
             store.remember(m.handle, stamp: m.datetime)
             store.saveMessage(m, notified: true)
             let sub = (m.peerName.isEmpty || m.peerNumber.isEmpty) ? "" : m.peerNumber
-            notify(title: who, body: m.subject, subtitle: sub)
+            notify(title: who, body: text, subtitle: sub)
         }
         emit("  ✓ 已通知并入库，本地共 \(store.count("message")) 条")
         emit("")

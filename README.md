@@ -23,6 +23,7 @@ V1 可用，形态是一个菜单栏应用：面板里选手机、开关监听�
 - 新短信延迟 2–4 秒（`--interval 2`）
 - 通知以 App 身份弹出（`HarmonySync.app`）：带 App 图标，能在通知中心里翻到
 - 已见 handle 持久化，重启不重复通知
+- 完整正文：新短信按 handle 逐条取回正文，再通知与入库，长短信在通知里也是全文
 - 手机端 SDP 记录、OBEX 全链路、列表解析、事件订阅的实测记录见技术方案 §7
 
 ## 界面
@@ -62,9 +63,10 @@ V1 可用，形态是一个菜单栏应用：面板里选手机、开关监听�
 | `run_fast_sync.command` | 双击启动：秒级轮询 |
 | `run_notify_check.command` | 双击运行：通知自检 |
 | `run_hfp_probe.command` | 双击运行：通话探针 |
+| `run_body_probe.command` | 双击运行：正文请求写法探测 |
 | `assets/notification.png` | 上面那张通知截图 |
 
-验证阶段的探针（SDP 查询与发布、OBEX 报文、列表解析、手机能力）源码在 git 历史里，取证结果收在技术方案 §7.1–§7.4，取回方式见技术方案 §7.7。
+验证阶段的探针（SDP 查询与发布、OBEX 报文、列表解析、手机能力）源码在 git 历史里，取证结果收在技术方案 §7.1–§7.4，取回方式见技术方案 §7.7。取正文的写法收敛在引擎内做成探测模式（`--body-probe` / `run_body_probe.command`）。
 
 ## 安装
 
@@ -95,7 +97,9 @@ V1 可用，形态是一个菜单栏应用：面板里选手机、开关监听�
 ./HarmonyCLI.bin --parse listing.xml      # 解析一份列表，看条数与正文
 ./HarmonyCLI.bin --codes codes.txt        # 验验证码识别，一行一条正文
 ./HarmonyCLI.bin --dump-notif             # 打印五种订阅写法的报文
+./HarmonyCLI.bin --dump-msg               # 打印取正文的候选写法与响应解析
 ./HarmonyCLI.bin --mns-selftest           # 事件订阅自检
+./HarmonyCLI.bin --body-probe             # 连手机跑一遍取正文的候选写法
 ```
 
 日志落在 `/tmp/harmony_sync_result.txt`，同时打到标准输出。菜单栏进程的退出在「活动监视器」里结束 `HarmonySync`。

@@ -88,6 +88,45 @@ struct HarmonyCLI {
             exit(0)
         }
 
+        // 本地自检：打印取正文的报文，并把一份合成响应走一遍解析，不碰蓝牙
+        if args.contains("--dump-msg") {
+            let handle = "400000000000839"
+            let cid: [UInt8] = [0x00, 0x00, 0x00, 0x07]
+            for (i, form) in BODY_FORMS.enumerated() {
+                let req = messageBodyRequest(form: form, handle: handle, connID: cid)
+                print("\(i) \(form.label)（\(req.count) 字节）")
+                print("   \(hex(req))")
+            }
+            print("")
+
+            let text = "【示例】这是一条超过一条短信长度的正文，列表接口只会给出前面一小段，完整内容要靠这次请求取回。"
+            var resp: [UInt8] = [HDR_CONNID] + cid
+            resp += lenHeader(HDR_END_OF_BODY, Array(text.utf8))
+            let packet = frame(opcode: 0xA0, body: resp)
+            print("合成响应（\(packet.count) 字节）")
+            print("   \(hex(packet))")
+
+            var body: [UInt8] = []
+            for (id, v) in parseObexHeaders(packet) where id == HDR_BODY || id == HDR_END_OF_BODY { body += v }
+            let decoded = cleanMessageBody(body)
+            print("   解出正文 \(decoded.count) 字：\(decoded)")
+            print("   与原文一致：\(decoded == text ? "是" : "否")")
+
+            // 分片：Continue 之后拼起来再收尾
+            let head = Array(text.utf8.prefix(20))
+            let tail = Array(text.utf8.dropFirst(20))
+            var first: [UInt8] = [HDR_CONNID] + cid
+            first += lenHeader(HDR_BODY, head)
+            var second: [UInt8] = [HDR_CONNID] + cid
+            second += lenHeader(HDR_END_OF_BODY, tail)
+            var joined: [UInt8] = []
+            for p in [frame(opcode: 0x90, body: first), frame(opcode: 0xA0, body: second)] {
+                for (id, v) in parseObexHeaders(p) where id == HDR_BODY || id == HDR_END_OF_BODY { joined += v }
+            }
+            print("   分片拼接（\(head.count) + \(tail.count) 字节）与原文一致：\(cleanMessageBody(joined) == text ? "是" : "否")")
+            exit(0)
+        }
+
         // 本地自检：用合成报文走一遍 MNS 入站处理，不碰蓝牙
         if args.contains("--mns-selftest") {
             var connID: [UInt8] = [0x00, 0x00, 0x00, 0x01]
@@ -169,7 +208,8 @@ struct HarmonyCLI {
             exit(0)
         }
 
-        let once = args.contains("--once")
+        if args.contains("--body-probe") { bodyProbe = true }
+        let once = args.contains("--once") || bodyProbe
         let reset = args.contains("--reset")
         if args.contains("--no-mns") { mnsEnabled = false }
         if let i = args.firstIndex(of: "--interval"), i + 1 < args.count,
