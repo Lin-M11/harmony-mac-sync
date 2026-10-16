@@ -27,7 +27,8 @@ var listingLimit: UInt16 = LISTING_LIMIT_DEFAULT
 let LISTING_WIDEN_CAP: UInt16 = 200      // 窗口打满时放宽的上限
 let MAX_CHUNKS = 80
 let STEP_TIMEOUT: Double = 15.0
-let RETRY_DELAY: Double = 8.0
+let CONNECT_TIMEOUT: Double = 8.0        // 单次「建链 + 开通道」的时限，超了就重来
+let RETRY_BACKOFF: [Double] = [2, 3, 5, 8, 10, 12]   // 连续失败时的重连节拍，秒
 
 let HOME = NSHomeDirectory()
 let DB_DIR = HOME + "/Library/Application Support/HarmonySync"
@@ -1054,7 +1055,7 @@ final class MnsServer: NSObject {
 
 // MARK: - 同步主体
 
-final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate {
+final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate, IOBluetoothDeviceAsyncCallbacks {
     let store: Store
     let device: IOBluetoothDevice
     let channelID: BluetoothRFCOMMChannelID
@@ -1092,6 +1093,13 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate {
     var onPoll: (() -> Void)?                // 每轮轮询结束
     private var stopped = false              // 用户主动断开后停在断开态
 
+    // 建链这一段的状态。手机离开再回来时，基带是断的，
+    // 打开通道的回调可能一直不来；下面这三样就是用来把这种情况收住的。
+    private var connectWatchdog: DispatchWorkItem?   // 单次建链的时限
+    private var pendingOpen: IOBluetoothRFCOMMChannel?  // 正在等打开回调的那条通道
+    private var connectAttempt = 0           // 建链轮次编号，用来丢掉过期回调
+    private var retryStep = 0                // 连续失败次数，决定下一拍等多久
+
     init(store: Store, device: IOBluetoothDevice, channelID: BluetoothRFCOMMChannelID, once: Bool) {
         self.store = store
         self.device = device
@@ -1108,11 +1116,17 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate {
     /// 主动断开：关掉通道、撤掉待跑的轮询，之后停在断开态。
     func stop() {
         stopped = true
+        connectWatchdog?.cancel()
+        connectWatchdog = nil
+        connectAttempt += 1
         pendingPoll?.cancel()
         pendingPoll = nil
         immediatePollPending = false
-        if let ch = channel { _ = ch.close() }
+        let old = channel
         channel = nil
+        pendingOpen = nil
+        awaiting = false
+        if let old { _ = old.close() }
         phase = .idle
         emit("已断开链路")
         onLinkChange?(false)
@@ -1134,23 +1148,103 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate {
         bodyVariantConfirmed = false
         messageBodySupported = nil
 
-        if let ch = channel { _ = ch.close() }
+        // 先把上一条通道摘下来再关：关掉的旧通道会回调 rfcommChannelClosed，
+        // 那时 channel 已经不是它了，回调会被丢掉，不会把新的一轮又带偏。
+        let old = channel
         channel = nil
+        pendingOpen = nil
+        awaiting = false
+        if let old { _ = old.close() }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            var ch: IOBluetoothRFCOMMChannel? = nil
-            let rc = self.device.openRFCOMMChannelAsync(&ch, withChannelID: self.channelID, delegate: self)
-            if rc != kIOReturnSuccess { emit("✗ 打开通道返回码 \(rc)") }
-            self.channel = ch
+        connectAttempt += 1
+        let attempt = connectAttempt
+        armConnectWatchdog(attempt: attempt)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            guard !self.stopped, attempt == self.connectAttempt else { return }
+            self.beginConnect(attempt: attempt)
         }
     }
 
-    func rfcommChannelOpenComplete(_ ch: IOBluetoothRFCOMMChannel!, status: IOReturn) {
-        guard status == kIOReturnSuccess else {
-            emit("✗ 通道打开失败 status=\(status)，\(Int(RETRY_DELAY)) 秒后重试")
+    /// 建链第一步：先把基带（ACL）接上，再开 RFCOMM。
+    /// 手机离开再回来时基带是断的，把 RFCOMM 直接压在断掉的基带上，打开回调可能一直不来。
+    func beginConnect(attempt: Int) {
+        guard !stopped, attempt == connectAttempt, phase == .connect else { return }
+
+        // 连着失败两轮、而系统还认为基带在，说明这条基带多半是僵的，拆掉重新建。
+        if retryStep >= 2, device.isConnected() {
+            emit("  基带状态可疑，拆掉重建")
+            _ = device.closeConnection()
+        }
+        if device.isConnected() {
+            openRFCOMM(attempt: attempt)
+            return
+        }
+
+        emit("  基带未连接，先建立 ACL")
+        let rc = device.openConnection(self)
+        if rc != kIOReturnSuccess {
+            emit("✗ ACL 建链返回码 \(rc)")
+            scheduleReconnect()
+        }
+        // 返回成功就等 connectionComplete 回调
+    }
+
+    func openRFCOMM(attempt: Int) {
+        guard !stopped, attempt == connectAttempt, phase == .connect else { return }
+        var ch: IOBluetoothRFCOMMChannel? = nil
+        let rc = device.openRFCOMMChannelAsync(&ch, withChannelID: channelID, delegate: self)
+        guard rc == kIOReturnSuccess else {
+            emit("✗ 打开通道返回码 \(rc)")
+            if let ch { _ = ch.close() }
+            channel = nil
             scheduleReconnect()
             return
         }
+        channel = ch
+        pendingOpen = ch
+    }
+
+    /// 单次建链的时限。打开通道的回调迟迟不来时，靠它把这一轮收掉重来；
+    /// 有这道兜底，建链这一段无论回调来不来都有出口。
+    func armConnectWatchdog(attempt: Int) {
+        connectWatchdog?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            guard !self.stopped, attempt == self.connectAttempt, self.phase == .connect else { return }
+            emit("  ⏱ 建链超时（\(Int(CONNECT_TIMEOUT)) 秒），重来")
+            self.scheduleReconnect()
+        }
+        connectWatchdog = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + CONNECT_TIMEOUT, execute: item)
+    }
+
+    // IOBluetoothDeviceAsyncCallbacks：openConnection 的结果落在这里
+    func connectionComplete(_ dev: IOBluetoothDevice!, status: IOReturn) {
+        guard !stopped, phase == .connect else { return }
+        guard channel == nil, pendingOpen == nil else { return }   // 上一轮迟到的 ACL 回调，丢掉
+        guard status == kIOReturnSuccess else {
+            emit("✗ ACL 建链失败 status=\(status)")
+            scheduleReconnect()
+            return
+        }
+        emit("  ACL 已建立")
+        openRFCOMM(attempt: connectAttempt)
+    }
+
+    func remoteNameRequestComplete(_ device: IOBluetoothDevice!, status: IOReturn) {}
+    func sdpQueryComplete(_ device: IOBluetoothDevice!, status: IOReturn) {}
+
+    func rfcommChannelOpenComplete(_ ch: IOBluetoothRFCOMMChannel!, status: IOReturn) {
+        guard !stopped else { return }
+        guard let opened = ch, opened === pendingOpen else { return }   // 上一轮迟到的回调，丢掉
+        guard status == kIOReturnSuccess else {
+            emit("✗ 通道打开失败 status=\(status)")
+            scheduleReconnect()
+            return
+        }
+        connectWatchdog?.cancel()
+        connectWatchdog = nil
+        retryStep = 0
         var body: [UInt8] = [0x10, 0x00, 0xFF, 0xFF]
         body += lenHeader(HDR_TARGET, MAS_UUID)
         onLinkChange?(true)
@@ -1158,6 +1252,7 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate {
     }
 
     func rfcommChannelClosed(_ ch: IOBluetoothRFCOMMChannel!) {
+        guard let closed = ch, closed === channel else { return }       // 换过通道后的旧回调，丢掉
         emit("通道已关闭")
         onLinkChange?(false)
         guard !stopped else { return }
@@ -1165,10 +1260,23 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate {
         scheduleReconnect()
     }
 
+    /// 重连节拍：连着失败就一次比一次等得久，连上之后回到最快那一档。
+    /// phase 落在 .idle 就说明已经排在队里了，重复的调用直接忽略，
+    /// 免得同一时刻开出两条通道、互相把对方的回调搅乱。
     func scheduleReconnect() {
         guard !stopped else { return }
+        guard phase != .idle else { return }
+        connectWatchdog?.cancel()
+        connectWatchdog = nil
+        pendingOpen = nil
+        awaiting = false
         phase = .idle
-        DispatchQueue.main.asyncAfter(deadline: .now() + RETRY_DELAY) {
+        connectAttempt += 1
+        token += 1                                    // 让在途的超时计时器失效
+        let delay = RETRY_BACKOFF[min(retryStep, RETRY_BACKOFF.count - 1)]
+        retryStep += 1
+        emit("  \(Int(delay)) 秒后重连（第 \(retryStep) 次）")
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             guard !self.stopped else { return }
             self.openSession()
         }
@@ -1195,6 +1303,7 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + STEP_TIMEOUT) {
             guard !self.stopped else { return }
             guard t == self.token else { return }
+            guard self.phase != .idle else { return }   // 已经在重连队列里了
             emit("  ⏱ 无响应，重连")
             self.scheduleReconnect()
         }
@@ -1246,6 +1355,7 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate {
     // MARK: 接收
 
     func rfcommChannelData(_ ch: IOBluetoothRFCOMMChannel!, data dataPointer: UnsafeMutableRawPointer!, length dataLength: Int) {
+        guard let cur = channel, ch === cur else { return }   // 旧通道上的残留数据，丢掉
         rxBuffer += Array(UnsafeRawBufferPointer(start: dataPointer, count: dataLength))
 
         while rxBuffer.count >= 3 {
@@ -1562,7 +1672,7 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate {
             emit("  下次轮询 \(Int(pollInterval)) 秒后")
         }
         let item = DispatchWorkItem {
-            guard self.channel != nil else { self.openSession(); return }
+            guard self.channel != nil else { self.scheduleReconnect(); return }
             self.phase = .listing
             self.sendListing()
         }
