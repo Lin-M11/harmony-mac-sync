@@ -77,6 +77,27 @@ struct HarmonyCLI {
             exit(0)
         }
 
+        // 本地自检：只打开数据库，把旧正文还原成短信内容，不碰蓝牙
+        if args.contains("--migrate") {
+            guard let store = Store(path: DB_PATH) else { exit(1) }
+            emit("库内共 \(store.count("message")) 条短信")
+            exit(0)
+        }
+
+        // 本地自检：拿一份取自手机的原始正文（bMessage 信封）走一遍解析，不碰蓝牙
+        if let i = args.firstIndex(of: "--body"), i + 1 < args.count {
+            let path = args[i + 1]
+            guard let data = FileManager.default.contents(atPath: path) else {
+                print("读不到 \(path)")
+                exit(1)
+            }
+            let text = cleanMessageBody([UInt8](data))
+            print("原始 \(data.count) 字节 → 正文 \(text.count) 字")
+            print(text)
+            print("验证码：\(firstVerificationCode(in: text) ?? "（没认出来）")")
+            exit(0)
+        }
+
         // 本地自检：打印五种订阅写法的报文，不碰蓝牙
         if args.contains("--dump-notif") {
             let learned: [UInt8] = [0x00, 0x00, 0x00, 0x07]

@@ -210,6 +210,7 @@ func messageBodyRequest(form: BodyForm, handle: String, connID: [UInt8]?) -> [UI
 }
 
 /// 正文响应收尾：去掉 UTF-8 BOM 与末尾的填充零字节，再去掉首尾空白。
+/// 取回的是完整 bMessage 信封，最后抽出里面的短信正文。
 func cleanMessageBody(_ raw: [UInt8]) -> String {
     var bytes = raw
     if bytes.count >= 3, bytes[0] == 0xEF, bytes[1] == 0xBB, bytes[2] == 0xBF {
@@ -219,7 +220,40 @@ func cleanMessageBody(_ raw: [UInt8]) -> String {
     while let last = text.unicodeScalars.last, last.value == 0 {
         text.unicodeScalars.removeLast()
     }
-    return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    return smsText(inBody: text)
+}
+
+/// 取回的正文是 OBEX bMessage 信封：
+///
+///     BEGIN:BMSG / VERSION:1.0 / STATUS:UNREAD / TYPE:SMS_GSM / FOLDER:…
+///     BEGIN:VCARD … END:VCARD      ← 发件人
+///     BEGIN:BENV / BEGIN:BBODY / CHARSET:UTF-8 / LENGTH:…
+///     BEGIN:MSG
+///     短信正文
+///     END:MSG
+///     END:BBODY / END:BENV / END:BMSG
+///
+/// 显示和通知只要 BEGIN:MSG 与 END:MSG 之间那段。长短信分几段时按顺序接起来。
+/// 不含信封头就原样返回；是信封但没有 MSG 段则返回空串，由调用方退回列表里的摘要。
+func smsText(inBody raw: String) -> String {
+    guard raw.range(of: "BEGIN:BMSG", options: .caseInsensitive) != nil else { return raw }
+
+    let normalized = raw
+        .replacingOccurrences(of: "\r\n", with: "\n")
+        .replacingOccurrences(of: "\r", with: "\n")
+
+    var parts: [String] = []
+    var rest = normalized[...]
+    while let head = rest.range(of: "BEGIN:MSG") {
+        let after = rest[head.upperBound...]
+        guard let tail = after.range(of: "END:MSG") else {
+            parts.append(String(after))
+            break
+        }
+        parts.append(String(after[..<tail.lowerBound]))
+        rest = after[tail.upperBound...]
+    }
+    return parts.joined().trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
 // MARK: - 列表解析
@@ -401,6 +435,34 @@ final class Store {
           value TEXT
         );
         """)
+        upgradeStoredBodies()
+    }
+
+    /// 早期版本把整段 bMessage 信封当正文存了。这里按同一套解析把库里的旧记录
+    /// 还原成短信内容，只需要跑一次。
+    private func upgradeStoredBodies() {
+        guard state("body_plain_v1") == nil else { return }
+
+        let rows = runMessages("""
+            SELECT id, handle, peer_number, peer_name, body, stamp, received_at, notified_at
+            FROM message WHERE body LIKE '%BEGIN:BMSG%'
+            """) { _ in }
+
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        if !rows.isEmpty,
+           sqlite3_prepare_v2(db, "UPDATE message SET body = ? WHERE id = ?", -1, &stmt, nil) == SQLITE_OK {
+            for m in rows {
+                let text = smsText(inBody: m.body)
+                guard !text.isEmpty, text != m.body else { continue }
+                sqlite3_reset(stmt)
+                sqlite3_bind_text(stmt, 1, text, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_int64(stmt, 2, m.id)
+                sqlite3_step(stmt)
+            }
+            emit("  库内旧正文已还原成短信内容（\(rows.count) 条）")
+        }
+        setState("body_plain_v1", "1")
     }
 
     func exec(_ sql: String) {

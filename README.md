@@ -96,6 +96,8 @@ V1 可用，形态是一个菜单栏应用：面板里选手机、开关监听�
 ./HarmonyCLI.bin --test-notify            # 通知自检
 ./HarmonyCLI.bin --parse listing.xml      # 解析一份列表，看条数与正文
 ./HarmonyCLI.bin --codes codes.txt        # 验验证码识别，一行一条正文
+./HarmonyCLI.bin --body raw.txt           # 拿一份取回的原始正文，看解出的短信内容
+./HarmonyCLI.bin --migrate                # 只打开数据库：旧记录正文还原成短信内容
 ./HarmonyCLI.bin --dump-notif             # 打印五种订阅写法的报文
 ./HarmonyCLI.bin --dump-msg               # 打印取正文的候选写法与响应解析
 ./HarmonyCLI.bin --mns-selftest           # 事件订阅自检
