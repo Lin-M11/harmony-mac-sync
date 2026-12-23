@@ -34,4 +34,4 @@ Previews use fictional data. The SMS notification is an illustration. HarmonySyn
 
 Messages stay on your Mac in separate SQLite databases for each device. **The app does not encrypt the database.** Sync logs omit senders, message bodies and codes. Notifications, local history and the clipboard can still expose sensitive content. Never post personal data in public issues.
 
-[Security](SECURITY.md) · [Architecture and tests](docs/architecture.md) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md) · [Report a problem](https://github.com/Lin-M11/harmony-mac-sync/issues/new/choose)
+[Security](SECURITY.md) · [Architecture and tests](docs/architecture.md) · [Mirroring and control plan](docs/mac-control.md) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md) · [Report a problem](https://github.com/Lin-M11/harmony-mac-sync/issues/new/choose)

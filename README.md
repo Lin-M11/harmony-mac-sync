@@ -38,6 +38,6 @@
 
 ## 开发与反馈
 
-[从源码构建](docs/installation.md) · [架构与自检命令](docs/architecture.md) · [路线图](docs/roadmap.md) · [贡献指南](CONTRIBUTING.md) · [提交反馈](https://github.com/Lin-M11/harmony-mac-sync/issues/new/choose)
+[从源码构建](docs/installation.md) · [架构与自检命令](docs/architecture.md) · [投屏与控制方案](docs/mac-control.md) · [路线图](docs/roadmap.md) · [贡献指南](CONTRIBUTING.md) · [提交反馈](https://github.com/Lin-M11/harmony-mac-sync/issues/new/choose)
 
 欢迎反馈不同机型的兼容性。请只提供系统版本、机型、复现步骤和脱敏后的结果。
