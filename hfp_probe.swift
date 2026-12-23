@@ -1,33 +1,18 @@
-// HFP 通话探针
-//
-// 走蓝牙 HFP，让 Mac 当免提端（HF）、手机当音频网关（AG）。用来确认三件事：
-//   1. 信令通道能否建立，来电号码能否收到
-//   2. SCO 音频通道能否建立
-//   3. 通话音频落到哪个系统音频设备上 —— 也就是「用连着 Mac 的耳机通话」是否成立
-//
-// 每步之间打一份音频设备快照（默认输入/输出、设备清单、传输类型），
-// 对比通话前后的差异，就能看出系统把 SCO 音频接到了哪里。
-//
-// 用法：由 run_hfp_probe.command 调用。不要直接跑，蓝牙权限判定要靠终端。
-
+// 被动 HFP 来电探针。仅观察信令和系统设备状态，不控制电话及音频。
 import Foundation
 import IOBluetooth
 import CoreAudio
 
-let PHONE_ADDR = "E8-1E-92-55-2D-D4"
-let LOG_PATH = "/tmp/hfp_probe_result.txt"
+let PHONE_ADDR = UserDefaults(suiteName: "com.linlu.harmonysync")?.string(forKey: "deviceAddress") ?? ""
 
 // 输出不缓冲：万一中途被打断，也能看到走到哪一步了
 setvbuf(stdout, nil, _IONBF, 0)
 
-var logBuffer = ""
 func emit(_ items: Any...) {
     let line = items.map { String(describing: $0) }.joined(separator: " ")
     let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
     let out = "[\(stamp)] \(line)"
     print(out)
-    logBuffer += out + "\n"
-    try? logBuffer.write(toFile: LOG_PATH, atomically: true, encoding: .utf8)
 }
 
 /// 边跑主循环边等条件成立，好让蓝牙回调有机会进来
@@ -222,10 +207,11 @@ final class Probe: NSObject, IOBluetoothHandsFreeDeviceDelegate {
 
     func handsFree(_ device: IOBluetoothHandsFreeDevice!, incomingCallFrom number: String!) {
         gotIncoming = true
-        emit("★ 来电：\(number ?? "（对方没给号码）")")
+        emit("★ 收到来电事件")
     }
 
     func handsFree(_ device: IOBluetoothHandsFreeDevice!, ringAttempt attempt: NSNumber!) {
+        gotIncoming = true
         emit("  响铃第 \(attempt?.intValue ?? 0) 次")
     }
 
@@ -237,7 +223,7 @@ final class Probe: NSObject, IOBluetoothHandsFreeDeviceDelegate {
     func handsFree(_ device: IOBluetoothHandsFreeDevice!, callSetupMode mode: NSNumber!) {
         let text: String
         switch mode?.intValue ?? 0 {
-        case 1:  text = "来电正在接入"
+        case 1:  gotIncoming = true; text = "来电正在接入"
         case 2:  text = "去电正在拨出"
         case 3:  text = "对方正在振铃"
         default: text = "没有通话在建立中"
@@ -258,17 +244,6 @@ final class Probe: NSObject, IOBluetoothHandsFreeDeviceDelegate {
         emit("  手机电量格数：\(charge?.intValue ?? -1) / 5")
     }
 
-    func handsFree(_ device: IOBluetoothHandsFreeDevice!, subscriberNumber number: String!) {
-        emit("  手机本机号：\(number ?? "（没给）")")
-    }
-
-    func handsFree(_ device: IOBluetoothHandsFreeDevice!, currentCall call: [AnyHashable: Any]!) {
-        emit("  当前通话条目：\(call ?? [:])")
-    }
-
-    func handsFree(_ device: IOBluetoothHandsFreeDevice!, unhandledResultCode code: String!) {
-        emit("  （手机回了一条本库没处理的结果码：\(code ?? "")）")
-    }
 }
 
 // MARK: - 主流程
@@ -289,11 +264,10 @@ if CommandLine.arguments.contains("--audio-only") {
 
 audioSnapshot("开始前")
 
-guard let dev = IOBluetoothDevice(addressString: PHONE_ADDR) else {
-    emit("✗ 设备对象构造失败：\(PHONE_ADDR)")
+guard !PHONE_ADDR.isEmpty, let dev = IOBluetoothDevice(addressString: PHONE_ADDR) else {
+    emit("请先在菜单栏选择手机")
     exit(1)
 }
-emit("目标设备：\(dev.name ?? "（没名字）")  \(dev.addressString ?? PHONE_ADDR)")
 emit("手机侧 HFP 音频网关服务：\(dev.isHandsFreeAudioGateway ? "有" : "没有")")
 emit("手机侧 HFP 免提端服务：\(dev.isHandsFreeDevice ? "有" : "没有")")
 
@@ -322,12 +296,11 @@ emit("  是否支持短信：\(probe.hf.isSMSEnabled ? "是" : "否")")
 for name in ["service", "call", "callsetup", "callheld", "signal", "roam", "battchg"] {
     emit("  指示器 \(name) = \(probe.hf.indicator(name))")
 }
-probe.hf.subscriberNumber()
 
 emit("")
 emit("────────────────────────────────────────")
 emit("  现在请用另一部手机拨打这台手机。")
-emit("  探针会等 180 秒，来电时自动接听。")
+emit("  探针会等 180 秒，请在手机上处理来电。")
 emit("────────────────────────────────────────")
 emit("")
 
@@ -337,46 +310,8 @@ guard waitUntil(180, "来电", { probe.gotIncoming }) else {
     exit(2)
 }
 
-hold(2.0)
-emit("→ 调用 acceptCall() 接听")
-probe.hf.acceptCall()
-
-waitUntil(20, "通话接通", { probe.callActive })
-hold(2.0)
-
-emit("→ 调用 connectSCO() 建立音频通道")
-probe.hf.connectSCO()
-let scoOK = waitUntil(20, "音频通道建立", { probe.scoOpen })
-emit("  音频通道状态：\(scoOK ? "已建立" : "未建立")，isSCOConnected = \(probe.hf.isSCOConnected())")
-
-hold(1.0)
-emit("→ 调用 transferAudioToComputer()，把通话音频转到电脑")
-probe.hf.transferAudioToComputer()
-hold(3.0)
-
-audioSnapshot("通话中")
-
-emit("")
-emit("────────────────────────────────────────")
-emit("  请做两件事，然后回到这里：")
-emit("    1. 对着耳机麦克风说话，问对方能不能听到你")
-emit("    2. 听耳机里有没有对方的声音")
-emit("  探针保持 90 秒，之后自动挂断。")
-emit("────────────────────────────────────────")
-emit("")
-
+emit("已收到来电，继续观察 90 秒。请在手机上处理。")
 hold(90.0)
-
-emit("→ 调用 endCall() 挂断")
-probe.hf.endCall()
-hold(3.0)
-
-audioSnapshot("挂断后")
-
-emit("→ 断开信令通道")
 probe.hf.disconnect()
 hold(2.0)
-
-emit("")
-emit("=== 探针结束 ===")
-exit(0)
+emit("探针结束")

@@ -38,14 +38,6 @@ struct HarmonyCLI {
             let msgs = parseListing(text)
             print("msg 元素 \(tags) 个，解析出 \(msgs.count) 条")
             print("正文含引号的条数：\(msgs.filter { $0.subject.contains("\"") }.count)")
-            print("最新 3 条：")
-            for m in msgs.prefix(3) {
-                print("  [\(prettyTime(m.datetime))] \(m.peerNumber) — \(m.subject)")
-            }
-            if let q = msgs.first(where: { $0.subject.contains("\"") }) {
-                print("含引号的样例：")
-                print("  [\(prettyTime(q.datetime))] \(q.peerNumber) — \(q.subject)")
-            }
             exit(0)
         }
 
@@ -71,15 +63,15 @@ struct HarmonyCLI {
             for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
                 let line = String(raw).trimmingCharacters(in: .whitespaces)
                 if line.isEmpty || line.hasPrefix("#") { continue }
-                let code = firstVerificationCode(in: line) ?? "（没认出来）"
-                print("\(code)\t← \(line)")
+                print(firstVerificationCode(in: line) == nil ? "未识别" : "已识别验证码")
             }
             exit(0)
         }
 
         // 本地自检：只打开数据库，把旧正文还原成短信内容，不碰蓝牙
+        let previous = UserDefaults(suiteName: "com.linlu.harmonysync")?.string(forKey: "deviceAddress") ?? ""
         if args.contains("--migrate") {
-            guard let store = Store(path: DB_PATH) else { exit(1) }
+            guard let store = Store.open(address: previous, previous: previous) else { exit(1) }
             emit("库内共 \(store.count("message")) 条短信")
             exit(0)
         }
@@ -93,8 +85,7 @@ struct HarmonyCLI {
             }
             let text = cleanMessageBody([UInt8](data))
             print("原始 \(data.count) 字节 → 正文 \(text.count) 字")
-            print(text)
-            print("验证码：\(firstVerificationCode(in: text) ?? "（没认出来）")")
+            print(firstVerificationCode(in: text) == nil ? "未识别" : "已识别验证码")
             exit(0)
         }
 
@@ -252,26 +243,31 @@ struct HarmonyCLI {
         // 通知身份：先问一次授权，之后新短信就能以 App 的名义弹出来
         Notifier.shared.prepare()
 
-        guard let store = Store(path: DB_PATH) else { exit(1) }
+        let target = args.first ?? previous
+        guard deviceKey(target) != nil else {
+            emit("请先在菜单栏选择手机，或传入蓝牙地址")
+            exit(1)
+        }
+        guard let store = Store.open(address: target, previous: previous) else { exit(1) }
 
         if reset {
-            store.exec("DELETE FROM seen_handle; DELETE FROM message; DELETE FROM sync_state;")
+            guard store.transaction({
+                store.exec("DELETE FROM seen_handle; DELETE FROM message; DELETE FROM sync_state;")
+            }) else { exit(1) }
             emit("已清空本地记录")
         }
 
-        let target = args.count > 0 ? args[0] : DEVICE_DEFAULT
         var channelID: BluetoothRFCOMMChannelID = CHANNEL_DEFAULT
         if args.count > 1, let v = UInt8(args[1]) { channelID = v }
 
         guard let device = IOBluetoothDevice(addressString: target) else {
-            emit("✗ 设备对象构造失败：\(target)")
+            emit("✗ 设备对象构造失败")
             exit(1)
         }
 
         let bootstrapped = store.state("bootstrap_at") != nil
-        emit("设备     : \(device.name ?? "?")")
         emit("通道     : \(channelID)")
-        emit("数据库   : \(DB_PATH)")
+        emit("数据库   : 设备独立存储")
         emit("轮询间隔 : \(Int(pollInterval)) 秒")
         emit("每轮条数 : \(listingLimit) 条")
         emit("模式     : \(once ? "只跑一轮" : "持续轮询")")
@@ -280,14 +276,13 @@ struct HarmonyCLI {
         emit("")
 
         let sync = Sync(store: store, device: device, channelID: channelID, once: once)
-        sync.baseline = !bootstrapped
 
+        let server = MnsServer()
         if mnsEnabled {
             emit("启动 MNS 服务端：发布 SDP 记录并监听")
-            let mns = MnsServer()
-            mns.ignoreChannelID = channelID
-            mns.start { detail in
-                sync.pollNow(detail)
+            server.expectedDevice = target
+            server.start { _ in
+                sync.pollNow()
             }
             emit("")
         }
@@ -303,6 +298,7 @@ struct HarmonyCLI {
         }
 
         CFRunLoopRun()
+        if mnsEnabled { server.stop() }
 
         emit("")
         emit("=== 结束 ===")

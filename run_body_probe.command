@@ -8,7 +8,7 @@
 #         依次用几种候选写法请求它的正文，看手机接受哪一种。
 #         命中的那种会固定下来，用于长短信取回完整正文。
 #
-# 结果：终端里直接看，同时落在 /tmp/harmony_sync_result.txt
+# 结果：终端里直接看，同时落在 ~/Library/Application Support/HarmonySync/sync.log
 
 cd "$(dirname "$0")" || exit 1
 
@@ -20,7 +20,7 @@ echo ""
 ./HarmonyCLI.bin --body-probe
 
 echo ""
-echo "运行日志：/tmp/harmony_sync_result.txt"
+echo "运行日志：~/Library/Application Support/HarmonySync/sync.log"
 echo ""
 echo "按回车关闭窗口"
 read -r _

@@ -17,9 +17,9 @@ struct PanelView: View {
                 monitorSection
                 HairLine()
                 recentSection
-                HairLine()
-                foot
             }
+            HairLine()
+            foot
         }
         .frame(width: 300)
         .background(Color.hsSurface)
@@ -61,11 +61,11 @@ struct PanelView: View {
 
     private var monitorSection: some View {
         VStack(spacing: 0) {
-            SettingRow(title: "短信监听", hint: "收到新短信时同步到 Mac") {
+            SettingRow(title: "短信监听", hint: model.smsLink == .connecting ? "正在连接手机…" : "收到新短信时同步到 Mac") {
                 HSSwitch(isOn: Binding(get: { model.smsMonitoring },
                                        set: { model.setSmsMonitoring($0) }))
             }
-            SettingRow(title: "通话监听", hint: "手机来电时在 Mac 上提示") {
+            SettingRow(title: "通话监听", hint: model.callHint) {
                 HSSwitch(isOn: Binding(get: { model.callMonitoring },
                                        set: { model.setCallMonitoring($0) }))
             }
@@ -144,13 +144,30 @@ struct PanelView: View {
 
     private var foot: some View {
         HStack(spacing: HS.s2) {
+            if model.picking {
+                Spacer()
+            } else {
+                connectionActions
+            }
+            PanelButton(title: "退出", fillWidth: false) {
+                NSApp.terminate(nil)
+            }
+            .help("退出 HarmonySync，保留监听设置")
+            .keyboardShortcut("q", modifiers: .command)
+        }
+        .padding(.horizontal, HS.s4)
+        .padding(.vertical, HS.s3)
+    }
+
+    private var connectionActions: some View {
+        Group {
             PanelButton(title: "打开消息记录", kind: .primary) {
                 dismissMenuBarPanel()
                 MessageWindowController.shared.show()
             }
-            PanelButton(title: model.smsMonitoring ? "断开" : "连接手机…",
+            PanelButton(title: (model.smsMonitoring || model.callMonitoring) ? "断开" : "连接手机…",
                         kind: .plain, fillWidth: false) {
-                if model.smsMonitoring {
+                if model.smsMonitoring || model.callMonitoring {
                     model.disconnect()
                 } else {
                     model.scanPairedDevices()
@@ -158,8 +175,6 @@ struct PanelView: View {
                 }
             }
         }
-        .padding(.horizontal, HS.s4)
-        .padding(.vertical, HS.s3)
     }
 
     /// 面板里只报时刻：日期由「最近收到」的上下文兜住

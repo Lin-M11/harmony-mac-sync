@@ -32,7 +32,7 @@ delegated: 原生 SwiftUI（macOS 菜单栏应用）。开发机没有 Xcode，�
 
 - 手机与 Mac 走蓝牙经典配对。首次手动连接，之后自动连接
 - 运行形态是菜单栏应用，不占 Dock
-- 数据落在 `~/Library/Application Support/HarmonySync/messages.db`
+- 数据落在 `~/Library/Application Support/HarmonySync/devices/<设备地址>.db`
 - 开发环境没有 Xcode，只有 CommandLineTools；构建走 `swiftc` + 打包脚本
 - 设计与视觉规范的依据是 impeccable，规范页是 HTML
 
@@ -44,7 +44,7 @@ delegated: 原生 SwiftUI（macOS 菜单栏应用）。开发机没有 Xcode，�
 - 完整正文：新短信按 handle 逐条取回正文后再通知与入库，取不到时用列表里的摘要兜底
 - 消息记录窗口：按时间倒序浏览，每条显示发件人、正文、时间；支持按发件人或关键词搜索、按日期筛选；识别短信里的验证码并可一键复制
 - 两个监听开关：短信监听、通话监听
-- 「短信监听」关掉即断开蓝牙连接
+- 关闭短信监听仅停止 MAP 和 MNS，通话监听独立运行
 - 首次手动连接手机，之后自动连接，断连自动重连
 - 开机自启
 - 菜单栏常驻，不占 Dock
@@ -52,7 +52,7 @@ delegated: 原生 SwiftUI（macOS 菜单栏应用）。开发机没有 Xcode，�
 约束与未定：
 
 - 目标平台是 macOS 菜单栏应用（SwiftUI）。`## Platform` 记 `ios`，是因为 impeccable 的原生取值只有 ios / android / adaptive；macOS 与 iOS 同属 Apple 原生 SwiftUI 体系，取 ios 才能载入最贴近的原生审计清单
-- **通话监听（HFP）后端待接**：HFP 探针尚未实测，界面先放开关与状态位，打开它不产生实际监听行为
+- **通话监听（HFP）已接入，待真机验收**。仅展示来电与忽略操作，不接听、不挂断、不主动切换音频。详见 [V1.1 与 V1.2 实施方案](docs/V1.1-V1.2.md)
 - 记录窗口只读：不提供删除单条或清空
 - App 推送通知（微信 / QQ 等）在任何路线下都拿不到，不做
 - 手机端不安装任何常驻应用

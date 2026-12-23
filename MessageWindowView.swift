@@ -218,11 +218,11 @@ struct MessageWindowView: View {
 
     /// 关键字、范围、库里总数，任一项变了就重新查
     private var reloadKey: String {
-        "\(keyword)\u{1}\(span.rawValue)\u{1}\(model.totalCount)"
+        "\(keyword)\u{1}\(span.rawValue)\u{1}\(model.totalCount)\u{1}\(model.chosenAddress)"
     }
 
     private func reload() {
-        items = model.store.searchMessages(keyword: keyword, since: span.since)
+        items = model.store?.searchMessages(keyword: keyword, since: span.since) ?? []
     }
 
     private var groups: [(day: Date, items: [StoredMessage])] {

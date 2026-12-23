@@ -10,6 +10,24 @@ struct HarmonySyncApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var model = AppModel.shared
 
+    init() {
+        // 独立通知自检不能激活用户保存的短信或电话监听。
+        if CommandLine.arguments.contains("--test-notify") {
+            let notifier = Notifier.shared
+            notifier.prepare(activate: true)
+            notifier.waitForAuthorization(seconds: 45)
+            notifier.reportSettings()
+            var result: Bool?
+            notifier.post(title: "通知自检", subtitle: "", body: "HarmonySync 测试通知") { result = $0 }
+            let deadline = Date().addingTimeInterval(5)
+            while result == nil && Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+            }
+            emit(result == true ? "测试通知已提交" : "测试通知未提交")
+            exit(result == true ? 0 : 1)
+        }
+    }
+
     var body: some Scene {
         MenuBarExtra {
             PanelView().environmentObject(model)
@@ -27,6 +45,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 通知身份：先问一次授权，之后新短信就能以 App 的名义弹出来
         Notifier.shared.prepare()
         _ = AppModel.shared
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
+    }
+
+    @objc private func wake() {
+        AppModel.shared.resumeAfterWake()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        AppModel.shared.shutdown()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

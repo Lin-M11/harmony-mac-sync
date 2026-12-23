@@ -21,7 +21,25 @@ final class AppModel: ObservableObject {
 
     // MARK: 界面状态
 
-    @Published private(set) var link: LinkState = .off
+    @Published private(set) var smsLink: LinkState = .off
+    @Published private(set) var callState: CallMonitor.State = .off
+    private let calls = CallMonitor()
+
+    var link: LinkState {
+        if smsLink == .connected || callState == .listening { return .connected }
+        if smsLink == .connecting || callState != .off { return .connecting }
+        return .off
+    }
+
+    var callHint: String {
+        switch callState {
+        case .off: return "来电时在 Mac 上提示"
+        case .connecting: return "正在连接手机…"
+        case .listening: return "已连接 · 仅提醒"
+        case .retrying: return "未连接 · 等待重试"
+        }
+    }
+
     @Published private(set) var recent: [StoredMessage] = []
     @Published private(set) var totalCount = 0
     @Published private(set) var lastSyncAt: Date?
@@ -86,7 +104,7 @@ final class AppModel: ObservableObject {
 
     // MARK: 私有
 
-    let store: Store
+    private(set) var store: Store?
     private var sync: Sync?
     private var mns: MnsServer?
     private var deviceAddress = ""
@@ -100,14 +118,14 @@ final class AppModel: ObservableObject {
     }
 
     private init() {
-        guard let s = Store(path: DB_PATH) else {
-            fatalError("打不开数据库：\(DB_PATH)")
-        }
-        store = s
-
+        calls.changed = { [weak self] state in self?.callState = state }
         deviceAddress = UserDefaults.standard.string(forKey: Key.address) ?? ""
+        if !needsSetup {
+            store = Store.open(address: deviceAddress, previous: deviceAddress)
+            if store == nil { statusNote = "短信数据库打开失败，请重新选择手机" }
+        }
         let saved = UserDefaults.standard.integer(forKey: Key.channel)
-        if saved > 0 { channelID = BluetoothRFCOMMChannelID(saved) }
+        if let id = UInt8(exactly: saved), id > 0 { channelID = id }
         callMonitoring = UserDefaults.standard.bool(forKey: Key.call)
         smsMonitoring = UserDefaults.standard.bool(forKey: Key.sms)
         refreshLaunchAtLogin()
@@ -119,6 +137,7 @@ final class AppModel: ObservableObject {
 
         // 选过手机、开关也开着，开机就把链路接上
         if !needsSetup && smsMonitoring { start() }
+        if !needsSetup && callMonitoring { startCalls() }
     }
 
     private func onMain(_ work: @escaping () -> Void) {
@@ -136,8 +155,17 @@ final class AppModel: ObservableObject {
     func setCallMonitoring(_ on: Bool) {
         callMonitoring = on
         UserDefaults.standard.set(on, forKey: Key.call)
-        if on && link == .off && !needsSetup { start() }
-        if !on { statusNote = "" }
+        if on { startCalls() } else { calls.stop() }
+    }
+
+    private func startCalls() {
+        guard !needsSetup else { picking = true; return }
+        guard let device = IOBluetoothDevice(addressString: deviceAddress) else {
+            setCallMonitoring(false)
+            statusNote = "找不到通话设备"
+            return
+        }
+        calls.start(device)
     }
 
     func setLaunchAtLogin(_ on: Bool) {
@@ -161,22 +189,34 @@ final class AppModel: ObservableObject {
     }
 
     func chooseDevice(_ d: PairedDevice) {
+        guard let next = Store.open(address: d.address, previous: deviceAddress) else {
+            picking = false
+            statusNote = "无法打开该设备的数据库"
+            return
+        }
+        let enableSMS = needsSetup || smsMonitoring || !callMonitoring
+        stop()
+        calls.stop()
+        store = next
+        lastSyncAt = nil
         deviceAddress = d.address
         deviceName = d.name
         UserDefaults.standard.set(d.address, forKey: Key.address)
+        channelID = CHANNEL_DEFAULT
         if let dev = IOBluetoothDevice(addressString: d.address) {
             channelID = Self.mapChannel(for: dev)
         }
         UserDefaults.standard.set(Int(channelID), forKey: Key.channel)
         picking = false
         statusNote = ""
-        smsMonitoring = true
-        UserDefaults.standard.set(true, forKey: Key.sms)
-        start()
+        refresh()
+        setSmsMonitoring(enableSMS)
+        if callMonitoring { startCalls() }
     }
 
     /// 断开：关掉通道，开关也跟着落下来（这个开关就是「要不要连着」）。
     func disconnect() {
+        setCallMonitoring(false)
         smsMonitoring = false
         UserDefaults.standard.set(false, forKey: Key.sms)
         stop()
@@ -185,22 +225,28 @@ final class AppModel: ObservableObject {
     private func start() {
         guard !deviceAddress.isEmpty else { picking = true; return }
         guard sync == nil else { return }
+        guard let store else {
+            statusNote = "请重新选择手机以打开短信数据库"
+            smsMonitoring = false
+            UserDefaults.standard.set(false, forKey: Key.sms)
+            return
+        }
         guard let device = IOBluetoothDevice(addressString: deviceAddress) else {
-            link = .off
+            smsLink = .off
             statusNote = "找不到设备 \(deviceAddress)"
             smsMonitoring = false
             UserDefaults.standard.set(false, forKey: Key.sms)
             return
         }
 
-        link = .connecting
+        smsLink = .connecting
         statusNote = ""
 
         let s = Sync(store: store, device: device, channelID: channelID, once: false)
         s.onLinkChange = { [weak self] up in
             self?.onMain {
                 guard let self else { return }
-                self.link = up ? .connected : .connecting
+                self.smsLink = up ? .connected : .connecting
                 self.statusNote = up ? "" : "链路断开，正在重连…"
                 self.refresh()
             }
@@ -212,27 +258,41 @@ final class AppModel: ObservableObject {
                 self?.refresh()
             }
         }
+        s.onCoverageWarning = { [weak self] in self?.statusNote = "手机分页受限，历史可能不全" }
         sync = s
         s.start()
 
         // 事件订阅是秒级延迟那条路：手机推来事件就立刻拉一次
         if mnsEnabled {
             let m = MnsServer()
-            m.ignoreChannelID = channelID
-            m.start { [weak self] detail in
-                self?.onMain { self?.statusNote = detail }
-                s.pollNow(detail)
-            }
+            m.expectedDevice = deviceAddress
             mns = m
+            m.start { _ in
+                s.pollNow()
+            }
         }
     }
 
+    func resumeAfterWake() {
+        if smsMonitoring { sync?.pollNow() }
+    }
+
+    /// 退出只释放本次会话，不改写用户保存的监听开关。
+    func shutdown() {
+        calls.stop()
+        stop()
+    }
+
     private func stop() {
+        sync?.onLinkChange = nil
+        sync?.onPoll = nil
+        sync?.onNewMessages = nil
+        sync?.onCoverageWarning = nil
         sync?.stop()
         sync = nil
         mns?.stop()
         mns = nil
-        link = .off
+        smsLink = .off
         statusNote = ""
         refresh()
     }
@@ -240,8 +300,8 @@ final class AppModel: ObservableObject {
     // MARK: 读库
 
     func refresh() {
-        recent = store.recentMessages(limit: 2)
-        totalCount = store.count("message")
+        recent = store?.recentMessages(limit: 2) ?? []
+        totalCount = store?.count("message") ?? 0
     }
 
     // MARK: 蓝牙

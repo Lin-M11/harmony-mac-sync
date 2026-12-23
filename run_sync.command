@@ -13,7 +13,7 @@
 
 cd "$(dirname "$0")" || exit 1
 
-BIN="./HarmonySync.app/Contents/MacOS/HarmonySync"
+BIN="./HarmonyCLI.bin"
 
 echo "========================================"
 echo " 鸿蒙短信 → Mac 同步"
@@ -25,8 +25,8 @@ echo ""
 "$BIN" "$@"
 
 echo ""
-echo "运行日志 ：/tmp/harmony_sync_result.txt"
-echo "本地数据库：~/Library/Application Support/HarmonySync/messages.db"
+echo "运行日志 ：~/Library/Application Support/HarmonySync/sync.log"
+echo "本地数据库：~/Library/Application Support/HarmonySync/devices/"
 echo ""
 echo "按回车关闭窗口"
 read -r _

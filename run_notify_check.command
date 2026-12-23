@@ -10,7 +10,7 @@
 cd "$(dirname "$0")" || exit 1
 
 SYNC_BIN="./HarmonySync.app/Contents/MacOS/HarmonySync"
-OUT=/tmp/harmony_sync_result.txt
+OUT="$HOME/Library/Application Support/HarmonySync/sync.log"
 
 {
   echo "########################################"
@@ -25,11 +25,6 @@ OUT=/tmp/harmony_sync_result.txt
   echo "  若系统弹出授权询问，点「允许」。"
   echo "  若没有弹出，到「系统设置 → 通知」里把本 App 的开关打开。"
   echo ""
-
-  # 先清掉可能还在跑的旧实例，避免它把日志覆盖掉
-  pkill -f "HarmonySync.app/Contents/MacOS/HarmonySync" 2>/dev/null
-  sleep 1
-  rm -f "$OUT"
 
   echo "[$(date '+%H:%M:%S')] 开始自检，若弹出授权询问请点「允许」"
   echo ""

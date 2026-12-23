@@ -1,6 +1,8 @@
 # harmony-mac-sync
 
-把鸿蒙手机的短信同步到 Mac：新短信即时弹系统通知，并落库留档。
+把鸿蒙手机的短信同步到 Mac，并在手机来电时显示提醒。电话仍在手机上处理。
+
+[查看 V1.1 和 V1.2 的实现方案、升级回退、真机验收与后续路线](docs/V1.1-V1.2.md)
 
 ## 原理
 
@@ -10,11 +12,11 @@ Mac 作为蓝牙客户端，直连手机暴露的标准蓝牙服务，手机端�
 |---|---|---|---|
 | 短信 | MAP | 读取短信、订阅新消息事件 | V1 |
 | 通讯录 | PBAP | 拉取通讯录与通话记录，反查来电姓名 | 规划中 |
-| 来电 | HFP | 读取来电号码（CLIP） | 规划中 |
+| 来电 | HFP | 独立监听来电，显示号码尾号，支持忽略 | V1.2，待真机验证 |
 
 ## 当前状态
 
-V1 可用，形态是一个菜单栏应用：面板里选手机、开关监听、看最近收到的短信，另有独立的「消息记录」窗口翻全部历史。
+V1.2.1 是一个菜单栏应用：面板里选手机、分别控制短信和来电监听、看最近收到的短信，另有独立的「消息记录」窗口翻全部历史。
 
 ![手机收到短信后，Mac 上弹出的系统通知](assets/notification.png)
 
@@ -48,6 +50,9 @@ V1 可用，形态是一个菜单栏应用：面板里选手机、开关监听�
 | `PRODUCT.md` | 产品真值：平台、技术栈、能力与边界 |
 | `DESIGN.md` | 视觉系统：颜色、字阶、圆角、间距、组件令牌 |
 | `design/设计规范.html` | 设计规范的实物样本，深浅两套取值可切换 |
+| `CallMonitor.swift` | HFP 信令、来电状态、悬浮提醒 |
+| `SMSStorage.swift` | 按设备分库、旧库复制、分页去重和通知提交 |
+| `Tests/run.sh` | 临时数据库与模拟事件离线回归 |
 | `HarmonyCore.swift` | 引擎：增量同步 + 系统通知 + 落库 + 查询 |
 | `HarmonyApp.swift` | App 入口：菜单栏项、窗口、后台形态 |
 | `PanelView.swift` | 菜单栏面板与选手机页 |
@@ -55,10 +60,10 @@ V1 可用，形态是一个菜单栏应用：面板里选手机、开关监听�
 | `AppModel.swift` | 界面状态与引擎之间的那一层 |
 | `DesignSystem.swift` | 视觉令牌与小组件（消息标记、开关、按钮、行底） |
 | `HarmonyCLI.swift` | 命令行入口：跑同步、看日志、各种本地自检 |
-| `hfp_probe.swift` | 通话探针：验证在 Mac 上接电话、通话音频走电脑 |
+| `hfp_probe.swift` | 被动来电探针，不接听、不挂断、不切换音频 |
 | `make_icon.swift` | 图标生成：App 图标 + 菜单栏模板图（链路通 / 断各一套） |
 | `build.sh` | 编译 App 与命令行两个目标，组装成 `HarmonySync.app` |
-| `package.sh` | 出可分发的 `dist/HarmonySync.app` 与 `dist/HarmonySync-1.0.dmg` |
+| `package.sh` | 出可分发的 `dist/HarmonySync.app` 与 `dist/HarmonySync-1.2.1.dmg` |
 | `run_sync.command` | 双击启动：增量同步 |
 | `run_fast_sync.command` | 双击启动：秒级轮询 |
 | `run_notify_check.command` | 双击运行：通知自检 |
@@ -74,7 +79,7 @@ V1 可用，形态是一个菜单栏应用：面板里选手机、开关监听�
 ./package.sh
 ```
 
-出 `dist/HarmonySync-1.0.dmg`：打开后把 `HarmonySync` 拖进 Applications（dmg 里放了快捷方式），双击就能用。应用自带图标、菜单栏模板图与 Info.plist，装在哪都能跑；数据落在 `~/Library/Application Support/HarmonySync/`。首次运行系统会问蓝牙与通知两项权限。
+出 `dist/HarmonySync-1.2.1.dmg`：打开后把 `HarmonySync` 拖进 Applications（dmg 里放了快捷方式），双击就能用。应用自带图标、菜单栏模板图与 Info.plist，装在哪都能跑；数据落在 `~/Library/Application Support/HarmonySync/`。首次运行系统会问蓝牙与通知两项权限。
 
 ## 构建
 
@@ -88,15 +93,16 @@ V1 可用，形态是一个菜单栏应用：面板里选手机、开关监听�
 
 双击 `HarmonySync.app`，菜单栏出现消息标记，点开就是面板。这个形态常驻菜单栏、不占 Dock。首次要在面板里选一次手机，之后开关是开着的状态就自动连上。
 
-命令行入口与 App 共用同一份引擎，自检都在这里跑：
+命令行入口与 App 共用同一份引擎。请先在菜单栏选择手机，或为同步命令指定蓝牙地址。同一设备请勿同时运行两个同步进程。
 
 ```bash
+./Tests/run.sh                            # 离线回归，无需蓝牙
 ./HarmonyCLI.bin                          # 持续同步
 ./HarmonyCLI.bin --interval 2             # 秒级轮询
 ./HarmonyCLI.bin --test-notify            # 通知自检
-./HarmonyCLI.bin --parse listing.xml      # 解析一份列表，看条数与正文
+./HarmonyCLI.bin --parse listing.xml      # 解析一份列表，只显示统计
 ./HarmonyCLI.bin --codes codes.txt        # 验验证码识别，一行一条正文
-./HarmonyCLI.bin --body raw.txt           # 拿一份取回的原始正文，看解出的短信内容
+./HarmonyCLI.bin --body raw.txt           # 解析取回的原始正文，显示长度和识别结果
 ./HarmonyCLI.bin --migrate                # 只打开数据库：旧记录正文还原成短信内容
 ./HarmonyCLI.bin --dump-notif             # 打印五种订阅写法的报文
 ./HarmonyCLI.bin --dump-msg               # 打印取正文的候选写法与响应解析
@@ -104,15 +110,15 @@ V1 可用，形态是一个菜单栏应用：面板里选手机、开关监听�
 ./HarmonyCLI.bin --body-probe             # 连手机跑一遍取正文的候选写法
 ```
 
-日志落在 `/tmp/harmony_sync_result.txt`，同时打到标准输出。菜单栏进程的退出在「活动监视器」里结束 `HarmonySync`。
+日志落在 `~/Library/Application Support/HarmonySync/sync.log`，同时打到标准输出。点击菜单栏面板右下角「退出」或在面板中按 ⌘Q 即可退出。下次启动会恢复监听设置。「断开」会关闭两个监听开关，应用继续运行。
 
 首次运行需要在系统询问里允许蓝牙与通知。若错过那次询问，到「系统设置 → 通知」里把本 App（`HarmonySync`）的开关打开即可。
 
-本地数据：`~/Library/Application Support/HarmonySync/messages.db`（`message` / `seen_handle` / `sync_state` 三张表）
+本地数据：`~/Library/Application Support/HarmonySync/devices/<设备地址>.db`（`message` / `seen_handle` / `sync_state` 三张表）
 
 ## 能力边界
 
-**可同步**：短信
+**可同步**：短信。来电仅在 Mac 显示提醒，点击忽略不影响手机。
 
 **不可同步**：App 推送通知
 

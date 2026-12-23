@@ -10,8 +10,8 @@
 
 cd "$(dirname "$0")" || exit 1
 
-SYNC_BIN="./HarmonySync.app/Contents/MacOS/HarmonySync"
-OUT=/tmp/harmony_sync_result.txt
+SYNC_BIN="./HarmonyCLI.bin"
+OUT="$HOME/Library/Application Support/HarmonySync/sync.log"
 SECONDS_TO_RUN=240
 
 {
