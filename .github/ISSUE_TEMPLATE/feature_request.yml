@@ -1,0 +1,23 @@
+name: 功能建议
+description: 分享使用场景和改进建议
+title: "[建议] "
+body:
+  - type: markdown
+    attributes:
+      value: 请先查看[路线图](https://github.com/Lin-M11/harmony-mac-sync/blob/main/docs/roadmap.md)。请使用虚构示例，不要附上私人数据。
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 你在什么情况下遇到了什么问题？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 希望 HarmonySync 如何帮助你？
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 目前的处理方式或其他建议

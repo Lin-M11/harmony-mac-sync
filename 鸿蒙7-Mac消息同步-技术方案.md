@@ -256,8 +256,8 @@ MNS 事件（秒级）  ──┐
 ```
 来电时手机 → Mac 推送：
   RING
-  +CLIP: "13800138000",129,,,,0        ← 来电号码
-  +CLCC: 1,1,4,0,0,"13800138000",129   ← 通话状态
+  +CLIP: "138XXXXXXXX",129,,,,0        ← 来电号码
+  +CLCC: 1,1,4,0,0,"138XXXXXXXX",129   ← 通话状态
 
 Mac → 手机（本期可选实现）：
   ATA      ← 接听
@@ -540,7 +540,7 @@ GET 续传: 0x83 | len | Connection ID                   ← 只带 Connection I
 <MAP-msg-listing version="1.0">
   <msg handle="400000000000839" subject="…" datetime="20261009T104036"
        sender_name="" sender_addressing="106876251015490"
-       recipient_addressing="+8613171726112" type="SMS_GSM" size="1"
+       recipient_addressing="+86138XXXXXXXX" type="SMS_GSM" size="1"
        text="yes" reception_status="complete" attachment_size="0"
        priority="no" read="no" sent="no" protected="no"/>
   …
@@ -970,7 +970,7 @@ $ HarmonySync --mns-selftest
 [11:17:04]   无新短信（列表 20 条）
 …
 [11:20:23]   ★ 新短信 1 条
-[11:20:23]     [2026-10-09 11:20:01] 8618828851954
+[11:20:23]     [2026-10-09 11:20:01] 已隐藏号码
 [11:20:23]       测试1
 [11:20:24]   ✓ 已通知并入库，本地共 1 条
 ```

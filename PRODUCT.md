@@ -64,7 +64,7 @@ delegated: 原生 SwiftUI（macOS 菜单栏应用）。开发机没有 Xcode，�
 
 ## Evidence on Hand
 
-- 实机通知截图：`assets/notification.png`（手机收到短信后 Mac 上弹出的系统通知）
+- 通知示意图见 `assets/screenshots/notification.png`，使用虚构短信。
 - 完整技术方案与全部实测记录：`鸿蒙7-Mac消息同步-技术方案.md`
 - 已跑通的链路：MAP OBEX 全链路、增量同步、以 App 身份弹出的系统通知
 - **没有的东西**：真实用户评价、下载量、性能基准、定价、竞品对比数据。后续任何设计都不得编造这些
