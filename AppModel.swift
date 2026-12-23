@@ -27,16 +27,17 @@ final class AppModel: ObservableObject {
 
     var link: LinkState {
         if smsLink == .connected || callState == .listening { return .connected }
-        if smsLink == .connecting || callState != .off { return .connecting }
+        if smsLink == .connecting || callState == .connecting || callState == .retrying { return .connecting }
         return .off
     }
 
     var callHint: String {
         switch callState {
         case .off: return "来电时在 Mac 上提示"
-        case .connecting: return "正在连接手机…"
+        case .connecting: return "正在连接通话服务…"
         case .listening: return "已连接 · 可手动控制"
         case .retrying: return "未连接 · 等待重试"
+        case .paused: return "未连接 · 打开电话重试"
         }
     }
 
@@ -76,6 +77,8 @@ final class AppModel: ObservableObject {
     /// 状态指示的短标签
     var stateLabel: String {
         if needsSetup { return "未连接" }
+        if callMonitoring && smsLink == .connected && callState != .listening { return "仅短信" }
+        if smsMonitoring && smsLink != .connected && callState == .listening { return "仅通话" }
         switch link {
         case .connected: return "已连接"
         case .connecting: return "连接中"

@@ -87,11 +87,14 @@ struct PhoneView: View {
                         Text(since, style: .timer).monospacedDigit().fixedSize()
                             .foregroundStyle(Color.hsAccent)
                     }
-                    Text(monitor.control.phase.rawValue).font(.hsCaption).foregroundStyle(Color.hsInk2)
+                    Text(monitor.control.phase == .offline ? monitor.connection.rawValue : monitor.control.phase.rawValue).font(.hsCaption).foregroundStyle(Color.hsInk2)
                 }
                 switch monitor.control.phase {
                 case .offline:
-                    Text("在菜单栏开启通话监听，等待手机连接。").font(.hsBody)
+                    Text(monitor.detail).font(.hsBody).fixedSize(horizontal: false, vertical: true)
+                    if monitor.connection.canRetry {
+                        PanelButton(title: "重试通话连接", fillWidth: false) { monitor.retryNow() }
+                    }
                 case .idle: dialer
                 case .blocked:
                     Text("通话状态不明确或有多路通话，请在手机上操作。").font(.hsBody)

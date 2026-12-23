@@ -8,7 +8,20 @@ private final class MockPhone: PhoneLink {
 }
 
 func testPhoneControls(_ first: Store, _ second: Store) {
+    var plan = CallMonitor.RetryPlan()
+    precondition(plan.next(onlineFailure: true) == 3)
+    precondition(plan.next(onlineFailure: true) == 6)
+    precondition(plan.next(onlineFailure: true) == nil)
+    for _ in 0..<10 { precondition(plan.next(onlineFailure: false) != nil) }
+    precondition(plan.next(onlineFailure: true) == 60)
+    precondition(CallMonitor.State.retrying.canRetry && CallMonitor.State.paused.canRetry)
+    for state in [CallMonitor.State.off, .connecting, .listening] {
+        precondition(!state.canRetry)
+    }
     let monitor = CallMonitor()
+    monitor.retryNow()
+    precondition(monitor.connection == .off && monitor.control.phase == .offline)
+    print("通过：在线连续失败暂停、离线退避、重试入口与关闭状态保护")
     let fake = MockPhone()
     let digits = "13800004567"
     monitor.useStore(first)

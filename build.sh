@@ -60,8 +60,8 @@ cat > "$NAME.app/Contents/Info.plist" <<PLIST
 	<key>CFBundleName</key><string>$NAME</string>
 	<key>CFBundleDisplayName</key><string>$DISPLAY_NAME</string>
 	<key>CFBundleIconFile</key><string>AppIcon</string>
-	<key>CFBundleShortVersionString</key><string>1.3.0</string>
-	<key>CFBundleVersion</key><string>14</string>
+	<key>CFBundleShortVersionString</key><string>1.3.1</string>
+	<key>CFBundleVersion</key><string>15</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>LSMinimumSystemVersion</key><string>15.0</string>
 	<key>LSUIElement</key><true/>

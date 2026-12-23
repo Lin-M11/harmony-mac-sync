@@ -22,7 +22,34 @@ struct IncomingCall {
 
 /// HFP 事件只更新本地状态，电话指令只能由显式操作发出。
 final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceDelegate {
-    enum State { case off, connecting, listening, retrying }
+    enum State: String {
+        case off = "监听已关闭"
+        case connecting = "通话连接中"
+        case listening = "通话已连接"
+        case retrying = "等待重试"
+        case paused = "通话未连接"
+
+        var canRetry: Bool { self == .retrying || self == .paused }
+    }
+
+    struct RetryPlan {
+        private var failures = 0
+        private var delay = 3
+
+        mutating func next(onlineFailure: Bool) -> Int? {
+            // 手机离开蓝牙范围时保留自动重连，只限制在线时连续握手失败。
+            failures = onlineFailure ? failures + 1 : 0
+            guard failures < 3 else { return nil }
+            defer { delay = min(60, delay * 2) }
+            return delay
+        }
+    }
+
+    @Published private(set) var connection: State = .off {
+        didSet { changed?(connection) }
+    }
+    @Published private(set) var detail = "在菜单栏开启通话监听。"
+    private var service = "手机通话服务"
     var changed: ((State) -> Void)?
     private var target: IOBluetoothDevice?
     private var link: PhoneLink?
@@ -31,7 +58,7 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
     private var hf: IOBluetoothHandsFreeDevice?
     private var timer: DispatchWorkItem?
     private var expiry: DispatchWorkItem?
-    private var retry = 0
+    private var retry = RetryPlan()
     @Published private(set) var call = IncomingCall()
     @Published private(set) var control = CallControl()
     @Published private(set) var history: [LocalCall] = []
@@ -67,9 +94,17 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
 
     func stop() {
         target = nil
-        retry = 0
+        retry = RetryPlan()
         releaseSession()
-        changed?(.off)
+        detail = "在菜单栏开启通话监听。"
+        connection = .off
+    }
+
+    func retryNow() {
+        guard connection.canRetry, target != nil else { return }
+        timer?.cancel()
+        retry = RetryPlan()
+        connect()
     }
 
     private func releaseSession() {
@@ -83,30 +118,62 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
         endRing()
         link = nil
         hf?.delegate = nil
-        hf?.disconnect()
+        // 未建立通话连接时不主动断开，以免干扰同一手机上的短信同步。
+        if let hf, hf.isConnected { hf.disconnect() }
         hf = nil
     }
 
     private func connect() {
         guard let target else { return }
-        changed?(.connecting)
+        var channel: UInt8 = 0
+        if let record = target.getServiceRecord(for: IOBluetoothSDPUUID(uuid16: 0x111f)),
+           record.getRFCOMMChannelID(&channel) == 0, channel > 0 {
+            service = "手机通话服务（通道 \(channel)）"
+        } else {
+            service = "手机通话服务"
+        }
+        detail = "正在连接\(service)，最多等待 30 秒。"
+        connection = .connecting
         guard let session = IOBluetoothHandsFreeDevice(device: target, delegate: self) else {
-            reconnect()
+            reconnect("无法创建通话会话。")
             return
         }
         hf = session
-        let watchdog = DispatchWorkItem { [weak self] in self?.reconnect() }
+        let watchdog = DispatchWorkItem { [weak self, weak session] in
+            guard let self, let session, self.hf === session, self.connection == .connecting else { return }
+            if session.isConnected {
+                self.connected(session)
+            } else {
+                self.reconnect("\(self.service)连接超时。")
+            }
+        }
         timer = watchdog
         DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: watchdog)
         session.connect()
     }
 
-    private func reconnect() {
+    private func connected(_ session: IOBluetoothHandsFreeDevice) {
+        timer?.cancel()
+        timer = nil
+        retry = RetryPlan()
+        link = session
+        detail = "正在读取手机通话状态。"
+        connection = .listening
+        refresh()
+    }
+
+    private func reconnect(_ reason: String) {
+        guard let target else { return }
+        let online = target.isConnected()
+        let failedAttempt = connection == .connecting
         releaseSession()
-        guard target != nil else { return }
-        changed?(.retrying)
-        let delay = [3, 6, 12, 30, 60][min(4, retry)]
-        retry += 1
+        guard let delay = retry.next(onlineFailure: online && failedAttempt) else {
+            detail = reason + "已暂停自动重试。可暂时断开手机上的其他免提设备，再重试。"
+            connection = .paused
+            return
+        }
+        detail = (online ? reason : "手机蓝牙未连接。") + "\(delay) 秒后自动重试。"
+        connection = .retrying
         let task = DispatchWorkItem { [weak self] in self?.connect() }
         timer = task
         DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay), execute: task)
@@ -121,18 +188,19 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
 
     func handsFree(_ device: IOBluetoothHandsFree!, connected status: NSNumber!) {
         receive(device) { monitor in
-            guard status?.intValue == 0 else { monitor.reconnect(); return }
-            monitor.timer?.cancel()
-            monitor.timer = nil
-            monitor.retry = 0
-            monitor.link = monitor.hf
-            monitor.changed?(.listening)
-            monitor.refresh()
+            guard monitor.connection == .connecting, let session = monitor.hf else { return }
+            guard status?.intValue == 0 else {
+                let code = status.map { String(format: "（0x%X）", $0.uint32Value) } ?? ""
+                monitor.reconnect("\(monitor.service)连接失败\(code)。")
+                return
+            }
+            // 连接标志尚未更新时保留超时复核，避免误报成功。
+            if session.isConnected { monitor.connected(session) }
         }
     }
 
     func handsFree(_ device: IOBluetoothHandsFree!, disconnected status: NSNumber!) {
-        receive(device) { $0.reconnect() }
+        receive(device) { $0.reconnect("通话连接已断开。") }
     }
 
     private func livePhase() -> CallPhase {
@@ -191,6 +259,10 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
     }
 
     private func apply(_ phase: CallPhase, number: String? = nil) {
+        if phase == .offline && connection == .listening {
+            reconnect("通话连接已断开。")
+            return
+        }
         if phase == .incoming, let number, !number.isEmpty {
             if let prior = incomingNumber, prior != number {
                 finishRecord(interrupted: true)
