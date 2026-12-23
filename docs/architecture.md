@@ -20,7 +20,7 @@ flowchart LR
 | --- | --- |
 | 生命周期 | [HarmonyApp.swift](../HarmonyApp.swift) 与 [AppModel.swift](../AppModel.swift) 管理菜单栏、设备选择和独立开关。 |
 | 短信 | [HarmonyCore.swift](../HarmonyCore.swift) 处理 MAP、MNS、断线重连、正文和系统通知。[SMSStorage.swift](../SMSStorage.swift) 负责设备分库、分页、事务与通知回写。 |
-| 来电 | [CallMonitor.swift](../CallMonitor.swift) 监听 HFP 状态并显示独立浮窗。忽略仅作用于本机本次来电。 |
+| 来电 | [CallMonitor.swift](../CallMonitor.swift) 监听 HFP 并复核手机状态。[控制逻辑](../CallControl.swift) 限制操作并保存脱敏历史。[电话窗口](../PhoneView.swift) 提供手动控制与拨号确认。 |
 | 界面 | [菜单栏](../PanelView.swift)、[历史窗口](../MessageWindowView.swift)、[组件](../DesignSystem.swift) 和 [设计规范](../DESIGN.md)。 |
 | 诊断 | [命令行入口](../HarmonyCLI.swift)、[来电探针](../hfp_probe.swift)、[离线回归](../Tests/Regression.swift)。 |
 

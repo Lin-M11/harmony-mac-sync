@@ -4,10 +4,14 @@ cd "$(dirname "$0")/.."
 temp=$(mktemp -d)
 trap 'rm -f "$temp/regression"; rmdir "$temp"' EXIT
 xcrun swiftc -D REGRESSION -parse-as-library -lsqlite3 \
-    HarmonyCore.swift SMSStorage.swift CallMonitor.swift DesignSystem.swift Tests/Regression.swift \
+    HarmonyCore.swift SMSStorage.swift CallControl.swift CallMonitor.swift PhoneView.swift DesignSystem.swift Tests/PhoneTests.swift Tests/Regression.swift \
     -o "$temp/regression"
 "$temp/regression"
-if grep -En '\.(acceptCall|acceptCallOnPhone|endCall|connectSCO|transferAudioToComputer|transferAudioToPhone)\(' CallMonitor.swift AppModel.swift HarmonyCore.swift HarmonyApp.swift hfp_probe.swift; then
-    echo '来电监听不得操作电话或音频'
+if grep -En '\.(acceptCallOnPhone|connectSCO|transferAudioToComputer|transferAudioToPhone)\(' *.swift; then
+    echo '应用及探针不得主动转移通话音频'
+    exit 1
+fi
+if grep -En '\.(acceptCall|endCall|dialNumber)\(' AppModel.swift HarmonyCore.swift HarmonyApp.swift PhoneView.swift PanelView.swift hfp_probe.swift; then
+    echo '通话操作只能经过受控的 HFP 适配器'
     exit 1
 fi

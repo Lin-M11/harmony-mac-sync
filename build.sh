@@ -15,12 +15,12 @@ cd "$(dirname "$0")"
 NAME=HarmonySync
 CLI_NAME=HarmonyCLI
 # 两个目标各有自己的入口，分开编译：App 走 SwiftUI 的 @main，命令行走 CLI 的 @main
-APP_SRC="SMSStorage.swift HarmonyCore.swift CallMonitor.swift DesignSystem.swift AppModel.swift PanelView.swift MessageWindowView.swift HarmonyApp.swift"
+APP_SRC="SMSStorage.swift HarmonyCore.swift CallControl.swift CallMonitor.swift PhoneView.swift DesignSystem.swift AppModel.swift PanelView.swift MessageWindowView.swift HarmonyApp.swift"
 CLI_SRC="SMSStorage.swift HarmonyCore.swift HarmonyCLI.swift"
 APP_FRAMEWORKS=(-framework IOBluetooth -framework SwiftUI -framework AppKit
                 -framework ServiceManagement -framework UserNotifications)
 DISPLAY_NAME="鸿蒙短信同步"
-DESC="用于连接手机并读取短信、监听来电"
+DESC="用于连接手机、同步短信、提醒来电，并按你的操作控制电话"
 
 # ---- 图标 ----
 if [[ -f make_icon.swift ]]; then
@@ -60,10 +60,10 @@ cat > "$NAME.app/Contents/Info.plist" <<PLIST
 	<key>CFBundleName</key><string>$NAME</string>
 	<key>CFBundleDisplayName</key><string>$DISPLAY_NAME</string>
 	<key>CFBundleIconFile</key><string>AppIcon</string>
-	<key>CFBundleShortVersionString</key><string>1.2.1</string>
-	<key>CFBundleVersion</key><string>13</string>
+	<key>CFBundleShortVersionString</key><string>1.3.0</string>
+	<key>CFBundleVersion</key><string>14</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>LSMinimumSystemVersion</key><string>13.0</string>
+	<key>LSMinimumSystemVersion</key><string>15.0</string>
 	<key>LSUIElement</key><true/>
 	<key>NSBluetoothAlwaysUsageDescription</key><string>$DESC</string>
 	<key>NSBluetoothPeripheralUsageDescription</key><string>$DESC</string>

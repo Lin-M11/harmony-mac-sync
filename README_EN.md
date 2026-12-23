@@ -8,6 +8,10 @@ Read incoming text messages from a HarmonyOS phone and copy verification codes f
 
 > **Compatibility** · The prerelease targets Apple silicon and macOS 15 or later. SMS was tested on a Huawei Pura 80 Pro running HarmonyOS 7. **Call alerts are experimental** and still need testing on physical devices. Compatibility depends on the Bluetooth services your phone exposes.
 
+## Local v1.3.0 test build
+
+The current source adds manual call handling, dialing with confirmation and up to 50 recent calls per device. It does not request audio transfer. Physical device verification is pending. The downloads and screenshots below still refer to the alert-only v1.2.1 prerelease. See the [v1.3 test guide](docs/V1.3.md).
+
 ## Get started
 
 1. Download the [DMG](https://github.com/Lin-M11/harmony-mac-sync/releases/download/v1.2.1/HarmonySync-1.2.1-arm64.dmg) or [ZIP](https://github.com/Lin-M11/harmony-mac-sync/releases/download/v1.2.1/HarmonySync-1.2.1-arm64.zip) and drag HarmonySync to Applications. The build is ad hoc signed and has not been notarized by Apple. If macOS blocks it, see [verification and source builds](docs/installation.md).

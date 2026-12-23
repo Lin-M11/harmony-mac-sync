@@ -52,7 +52,7 @@ delegated: 原生 SwiftUI（macOS 菜单栏应用）。开发机没有 Xcode，�
 约束与未定：
 
 - 目标平台是 macOS 菜单栏应用（SwiftUI）。`## Platform` 记 `ios`，是因为 impeccable 的原生取值只有 ios / android / adaptive；macOS 与 iOS 同属 Apple 原生 SwiftUI 体系，取 ios 才能载入最贴近的原生审计清单
-- **通话监听（HFP）已接入，待真机验收**。仅展示来电与忽略操作，不接听、不挂断、不主动切换音频。详见 [V1.1 与 V1.2 实施方案](docs/V1.1-V1.2.md)
+- **通话监听（HFP）已接入，待真机验收**。V1.2 仅提醒，V1.3 新增[显式操作与本地通话记录](docs/V1.3.md)，不自动接听、不主动切换音频。详见 [V1.1 与 V1.2 实施方案](docs/V1.1-V1.2.md)
 - 记录窗口只读：不提供删除单条或清空
 - App 推送通知（微信 / QQ 等）在任何路线下都拿不到，不做
 - 手机端不安装任何常驻应用

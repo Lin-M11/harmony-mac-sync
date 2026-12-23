@@ -69,6 +69,12 @@ struct PanelView: View {
                 HSSwitch(isOn: Binding(get: { model.callMonitoring },
                                        set: { model.setCallMonitoring($0) }))
             }
+            SettingRow(title: "电话", hint: "拨号、接听与最近通话") {
+                PanelButton(title: "打开…", kind: .plain, fillWidth: false) {
+                    dismissMenuBarPanel()
+                    model.showPhone()
+                }
+            }
             SettingRow(title: "开机自启", hint: "登录后在菜单栏待命") {
                 HSSwitch(isOn: Binding(get: { model.launchAtLogin },
                                        set: { model.setLaunchAtLogin($0) }))

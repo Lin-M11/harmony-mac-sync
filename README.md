@@ -8,6 +8,12 @@
 
 > **兼容性**　预发布包适用于搭载 Apple 芯片的 Mac，最低系统版本为 macOS 15。短信功能已在华为 Pura 80 Pro（HarmonyOS 7）上验证。**来电提醒仍在实验阶段**，需要更多真机测试。其他机型的支持情况取决于手机开放的蓝牙服务。
 
+## V1.3.0 本地测试版
+
+当前源码加入手动接听、拒接、挂断、二次确认拨号和按设备保存的最近通话。开启「通话监听」，在菜单栏选择「电话 → 打开…」。只在用户操作后发送指令，不主动切换音频。详见 [V1.3 使用说明与真机验收](docs/V1.3.md)。
+
+以下下载链接与界面预览对应已发布的 V1.2.1，仅提供来电提醒。V1.3.0 仍待真机验证。
+
 ## 开始使用
 
 1. 下载 [DMG 安装包](https://github.com/Lin-M11/harmony-mac-sync/releases/download/v1.2.1/HarmonySync-1.2.1-arm64.dmg) 或 [ZIP 压缩包](https://github.com/Lin-M11/harmony-mac-sync/releases/download/v1.2.1/HarmonySync-1.2.1-arm64.zip)，将 HarmonySync 拖入「应用程序」。当前使用本地临时签名，未经 Apple 公证。若系统阻止打开，请先阅读[校验与源码构建指南](docs/installation.md)。

@@ -74,8 +74,9 @@ struct Regression {
         precondition(unbound.count("message") == 0 && reselected.count("message") == 0)
         print("通过：旧库归属未知时不分给新设备、宽窗口停止于已见边界")
 
+        testPhoneControls(phone, other)
         let monitor = CallMonitor()
-        for event in ["connected", "disconnected", "ringAttempt", "incomingCallFrom", "callSetupMode", "isCallActive"] {
+        for event in ["connected", "disconnected", "ringAttempt", "incomingCallFrom", "callSetupMode", "isCallActive", "callHoldState"] {
             precondition(monitor.responds(to: NSSelectorFromString("handsFree:\(event):")))
         }
         var call = IncomingCall()

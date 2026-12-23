@@ -35,7 +35,7 @@ final class AppModel: ObservableObject {
         switch callState {
         case .off: return "来电时在 Mac 上提示"
         case .connecting: return "正在连接手机…"
-        case .listening: return "已连接 · 仅提醒"
+        case .listening: return "已连接 · 可手动控制"
         case .retrying: return "未连接 · 等待重试"
         }
     }
@@ -124,6 +124,7 @@ final class AppModel: ObservableObject {
             store = Store.open(address: deviceAddress, previous: deviceAddress)
             if store == nil { statusNote = "短信数据库打开失败，请重新选择手机" }
         }
+        calls.useStore(store)
         let saved = UserDefaults.standard.integer(forKey: Key.channel)
         if let id = UInt8(exactly: saved), id > 0 { channelID = id }
         callMonitoring = UserDefaults.standard.bool(forKey: Key.call)
@@ -150,6 +151,11 @@ final class AppModel: ObservableObject {
         smsMonitoring = on
         UserDefaults.standard.set(on, forKey: Key.sms)
         if on { start() } else { stop() }
+    }
+
+    func showPhone() {
+        guard !needsSetup else { picking = true; return }
+        PhoneWindowController.shared.show(monitor: calls, deviceName: titleText)
     }
 
     func setCallMonitoring(_ on: Bool) {
@@ -197,7 +203,9 @@ final class AppModel: ObservableObject {
         let enableSMS = needsSetup || smsMonitoring || !callMonitoring
         stop()
         calls.stop()
+        PhoneWindowController.shared.close()
         store = next
+        calls.useStore(next)
         lastSyncAt = nil
         deviceAddress = d.address
         deviceName = d.name
