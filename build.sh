@@ -15,7 +15,7 @@ cd "$(dirname "$0")"
 NAME=HarmonySync
 CLI_NAME=HarmonyCLI
 # 两个目标各有自己的入口，分开编译：App 走 SwiftUI 的 @main，命令行走 CLI 的 @main
-APP_SRC="HFPAlerts.swift SMSFeatures.swift SMSStorage.swift HarmonyCore.swift CallControl.swift CallMonitor.swift PhoneView.swift DesignSystem.swift AppModel.swift PanelView.swift MessageWindowView.swift HarmonyApp.swift"
+APP_SRC="CallerID.swift HFPAlerts.swift SMSFeatures.swift SMSStorage.swift HarmonyCore.swift CallControl.swift CallMonitor.swift PhoneView.swift DesignSystem.swift AppModel.swift PanelView.swift MessageWindowView.swift HarmonyApp.swift"
 CLI_SRC="SMSFeatures.swift SMSStorage.swift HarmonyCore.swift HarmonyCLI.swift"
 APP_FRAMEWORKS=(-framework IOBluetooth -framework SwiftUI -framework AppKit
                 -framework ServiceManagement -framework UserNotifications)
@@ -26,9 +26,9 @@ VERSION=1.4.0
 BUILD=16
 if [[ "${HFP_ALERTS:-0}" == 1 ]]; then
   APP_FRAMEWORKS+=(-D HFP_ALERTS)
-  VERSION=1.4.1
-  BUILD=17
-  DESC="用于连接已配对的手机，同步短信，并在手动开启后提醒来电"
+  VERSION=1.4.2
+  BUILD=18
+  DESC="用于连接已配对的手机，同步短信，并在手动开启后提醒来电与按确认拒接"
 fi
 
 # ---- 图标 ----
@@ -74,6 +74,7 @@ cat > "$NAME.app/Contents/Info.plist" <<PLIST
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>LSMinimumSystemVersion</key><string>15.0</string>
 	<key>LSUIElement</key><true/>
+	<key>NSContactsUsageDescription</key><string>仅在你开启联系人匹配后，用来电号码查询本机联系人姓名。</string>
 	<key>NSBluetoothAlwaysUsageDescription</key><string>$DESC</string>
 	<key>NSBluetoothPeripheralUsageDescription</key><string>$DESC</string>
 </dict>

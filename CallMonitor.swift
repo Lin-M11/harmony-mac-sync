@@ -1,4 +1,5 @@
 import AppKit
+import Contacts
 import SwiftUI
 import IOBluetooth
 
@@ -72,6 +73,55 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
     private var settling: DispatchWorkItem?
     private weak var store: Store?
 
+    @Published private(set) var callerTicket: UUID?
+    @Published private(set) var callerName: String?
+    @Published private(set) var useContacts = false
+    @Published private(set) var contactsDenied = false
+    @Published private(set) var confirming = false
+    private var permissionID = UUID()
+    private var confirmationStart: TimeInterval = 0
+
+    func setContacts(_ enabled: Bool) {
+        permissionID = UUID()
+        let id = permissionID
+        callerName = nil
+        useContacts = false
+        contactsDenied = false
+        guard enabled else { return }
+        CNContactStore().requestAccess(for: .contacts) { [weak self] granted, _ in
+            DispatchQueue.main.async {
+                guard let self, self.permissionID == id else { return }
+                self.useContacts = granted
+                self.contactsDenied = !granted
+            }
+        }
+    }
+
+    private func clearIdentity() {
+        callerTicket = nil
+        callerName = nil
+        confirming = false
+    }
+
+    func decline(_ ticket: UUID, confirmed: Bool) {
+        #if HFP_ALERTS
+        guard callerTicket == ticket, call.visible, connection == .listening else { return }
+        if !confirmed {
+            confirmationStart = ProcessInfo.processInfo.systemUptime
+            confirming = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                if self?.callerTicket == ticket { self?.confirming = false }
+            }
+            return
+        }
+        let elapsed = ProcessInfo.processInfo.systemUptime - confirmationStart
+        guard confirming, elapsed >= 0.65, elapsed <= 4 else { return }
+        confirming = false
+        callerTicket = nil
+        alerts?.confirm(ticket)
+        #endif
+    }
+
     func useStore(_ store: Store?) {
         self.store = store
         history = store?.recentCalls ?? []
@@ -96,6 +146,7 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
     }
 
     func stop() {
+        setContacts(false)
         target = nil
         retry = RetryPlan()
         releaseSession()
@@ -137,6 +188,21 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
         connection = .connecting
         let session = HFPAlertSession()
         alerts = session
+        session.onIdentity = { [weak self, weak session] ticket, identity in
+            guard let self, let session, self.alerts === session else { return }
+            self.clearIdentity()
+            guard let identity, self.call.visible else { return }
+            self.call.ring(identity.number)
+            #if !HFP_PROBE
+            self.callerTicket = ticket
+            #endif
+            if self.useContacts {
+                CallerContacts.lookup(identity.number) { [weak self] name in
+                    guard let self, self.useContacts, self.callerTicket == ticket else { return }
+                    self.callerName = name
+                }
+            }
+        }
         session.onEvent = { [weak self, weak session] event in
             guard let self, let session, self.alerts === session else { return }
             switch event {
@@ -149,7 +215,7 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
                 if self.connection == .listening { self.showRing(nil) }
             case .end: self.endRing()
             case .failed: self.reconnect("来电提醒连接已中断。")
-            case .send: break
+            case .send, .response, .unsafe: break
             }
         }
         guard session.open(target) else {
@@ -370,6 +436,10 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
 
     func ignore(revision: UUID) {
         guard revision == control.revision else { return }
+        clearIdentity()
+        #if HFP_ALERTS
+        alerts?.cancelCheck()
+        #endif
         call.ignore()
         panel?.orderOut(nil)
     }
@@ -408,6 +478,10 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
         expiry?.cancel()
         expiry = nil
         incomingNumber = nil
+        clearIdentity()
+        #if HFP_ALERTS
+        alerts?.cancelCheck()
+        #endif
         call.end()
         panel?.orderOut(nil)
         panel = nil

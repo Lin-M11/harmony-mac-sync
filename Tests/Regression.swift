@@ -6,6 +6,7 @@ struct Regression {
     @MainActor
     static func main() async throws {
         testHFPAlerts()
+        testCallCheck()
         try baseline()
         try testSMSFeatures()
         try await testSearch()

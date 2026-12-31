@@ -29,7 +29,7 @@ final class AppModel: ObservableObject {
 
     @Published private(set) var smsLink: LinkState = .off
     @Published private(set) var callState: CallMonitor.State = .off
-    private let calls = CallMonitor()
+    let calls = CallMonitor()
 
     var link: LinkState {
         if smsLink == .connected || callState == .listening { return .connected }
@@ -41,7 +41,7 @@ final class AppModel: ObservableObject {
         switch callState {
         case .off: return "来电时在 Mac 上提示"
         case .connecting: return "正在连接通话服务…"
-        case .listening: return "已连接 · 仅提醒"
+        case .listening: return "已连接 · 手动拒接"
         case .retrying: return "未连接 · 等待重试"
         case .paused: return "未连接 · 已暂停重试"
         }

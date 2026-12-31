@@ -29,12 +29,12 @@ enum HFPService {
 /// 只协商基本通话指示器。手机决定指示器顺序，不能写死 callsetup 的索引。
 struct HFPIndicators {
     enum Command: String, CaseIterable {
-        case features = "AT+BRSF=0"
+        case features = "AT+BRSF=32"
         case names = "AT+CIND=?"
         case values = "AT+CIND?"
         case subscribe = "AT+CMER=3,0,0,1"
     }
-    enum Event: Equatable { case send(Command), ready, ring, end, failed }
+    enum Event: Equatable { case send(Command), ready, ring, end, failed, response(String), unsafe }
 
     private var pending: Command? = .features
     private var answered = false
@@ -43,7 +43,9 @@ struct HFPIndicators {
     private var names: [String] = []
     private var setup: Int?
     private var active = false
+    private var held = false
     private var ringing = false
+    var safeToCheck: Bool { ringing && !active && !held && names.contains("callheld") && !failed }
 
     mutating func feed(_ data: [UInt8]) -> [Event] {
         var events = [Event]()
@@ -78,11 +80,18 @@ struct HFPIndicators {
             switch names[pair[0] - 1] {
             case "callsetup": setup = pair[1]
             case "call": active = pair[1] != 0
+            case "callheld":
+                held = pair[1] != 0
+                if held { return [.unsafe] }
             default: return []
             }
             return update()
         }
         guard let command = pending else {
+            if line.hasPrefix("+CCWA:") { return [.unsafe] }
+            if line.hasPrefix("+CLCC:") || line == "OK" || line == "ERROR" || line.hasPrefix("+CME ERROR") {
+                return [.response(line)]
+            }
             if line == "NO CARRIER" { setup = 0; return update() }
             return []
         }
@@ -116,6 +125,7 @@ struct HFPIndicators {
                   (0...3).contains(values[i]), (0...1).contains(values[j]) else { return [] }
             setup = values[i]
             active = values[j] == 1
+            held = names.firstIndex(of: "callheld").map { values[$0] != 0 } ?? true
             answered = true
         default: break
         }
@@ -133,11 +143,13 @@ struct HFPIndicators {
     }
 }
 
-/// 每轮创建独立的 delegate，只关闭自己的 RFCOMM。无拨号、接听、挂断、号码或音频请求。
+/// 每轮创建独立的 delegate。只在显式确认并复核同一来电后才允许拒接。
 final class HFPAlertSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
     private var channel: IOBluetoothRFCOMMChannel?
     private var parser = HFPIndicators()
     private var opened = false
+    private var check = CallCheck()
+    var onIdentity: ((UUID, IncomingIdentity?) -> Void)?
     var onEvent: ((HFPIndicators.Event) -> Void)?
 
     func open(_ device: IOBluetoothDevice) -> Bool {
@@ -151,20 +163,65 @@ final class HFPAlertSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
 
     func close() {
         onEvent = nil
+        onIdentity = nil
+        check.end()
         let old = channel
         channel = nil
         _ = old?.setDelegate(nil)
         _ = old?.close()
     }
 
+    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    func cancelCheck() { check.end() }
+
+    func confirm(_ id: UUID) {
+        guard parser.safeToCheck, channel?.isOpen() == true else { return }
+        perform(check.confirm(id, now: now))
+    }
+
+    private func write(_ text: String) {
+        guard let channel, channel.isOpen() else { onEvent?(.failed); return }
+        var bytes = Array((text + "\r").utf8)
+        let length = UInt16(bytes.count)
+        if channel.writeSync(&bytes, length: length) != kIOReturnSuccess { onEvent?(.failed) }
+    }
+
+    private func perform(_ action: CallCheck.Action?) {
+        switch action {
+        case .query: write("AT+CLCC")
+        case .identified(let caller): onIdentity?(check.ticket, caller)
+        case .blocked: onIdentity?(check.ticket, nil)
+        case .decline:
+            // 等本批及已排队的状态变化处理完。发生任何换线、关闭或超时均放弃。
+            let ticket = check.ticket
+            let limit = now + 0.2
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.check.ticket == ticket, self.parser.safeToCheck,
+                      self.now <= limit, self.channel?.isOpen() == true else { return }
+                #if !HFP_PROBE
+                self.write("AT+CHUP")
+                #endif
+            }
+        case nil: break
+        }
+    }
+
     private func dispatch(_ event: HFPIndicators.Event) {
-        guard let channel else { return }
-        if case .send(let command) = event {
-            var bytes = Array((command.rawValue + "\r").utf8)
-            let length = UInt16(bytes.count)
-            if channel.writeSync(&bytes, length: length) != kIOReturnSuccess { onEvent?(.failed) }
-        } else {
+        guard channel != nil else { return }
+        switch event {
+        case .send(let command): write(command.rawValue)
+        case .ring:
             onEvent?(event)
+            if parser.safeToCheck { perform(check.begin(now: now)) }
+        case .response(let line):
+            check.completeDecline(line)
+            perform(check.receive(line, now: now))
+        case .unsafe, .end, .failed:
+            check.end()
+            onIdentity?(check.ticket, nil)
+            onEvent?(event)
+        case .ready: onEvent?(event)
         }
     }
 

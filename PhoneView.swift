@@ -13,6 +13,15 @@ struct PhoneActions: View {
                 PanelButton(title: "忽略", fillWidth: false) { monitor.ignore(revision: state.revision) }
                     .help("只收起 Mac 提醒，不影响手机响铃")
             }
+            if banner, let ticket = monitor.callerTicket {
+                let confirming = monitor.confirming
+                Button(confirming ? "确认拒接" : "拒接…") {
+                    monitor.decline(ticket, confirmed: confirming)
+                }
+                .buttonStyle(.bordered)
+                .tint(Color.hsDanger)
+                .help("再次确认会在手机上拒接。已在手机上操作时请勿点击。")
+            }
             if state.phase == .incoming {
                 PanelButton(title: "拒接", enabled: !state.pending) {
                     monitor.perform(.decline, revision: state.revision)
@@ -48,8 +57,8 @@ struct RingBanner: View {
                     .frame(width: 40, height: 40)
                     .background(Color.hsAccentSoft, in: Circle())
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(monitor.call.label).font(.hsSectionTitle).foregroundStyle(Color.hsInk)
-                    Text(monitor.control.message.isEmpty
+                    Text(monitor.callerName ?? monitor.call.label).font(.hsSectionTitle).foregroundStyle(Color.hsInk).lineLimit(1)
+                    Text(monitor.confirming ? "再次点击将在手机上拒接" : monitor.control.message.isEmpty
                          ? (monitor.control.phase == .incoming ? "手机来电" : "请在手机上处理")
                          : monitor.control.message)
                         .font(.hsCaption).foregroundStyle(Color.hsInk2)

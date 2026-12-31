@@ -96,8 +96,9 @@ struct PanelView: View {
                     HSSwitch(isOn: Binding(get: { model.callMonitoring },
                                            set: { model.setCallMonitoring($0) }))
                         .accessibilityLabel("来电提醒")
-                        .help("只提醒，不控制电话。退出应用或更换手机后关闭。")
+                        .help("退出或更换手机后关闭。")
                 }
+                if model.callMonitoring { ContactOption(monitor: model.calls) }
             }
             SettingRow(title: "开机自启", hint: "登录后在菜单栏待命") {
                 HSSwitch(isOn: Binding(get: { model.launchAtLogin },
@@ -314,5 +315,15 @@ struct DevicePickerView: View {
         .buttonStyle(.plain)
         .modifier(RowSurface(hovered: hovered == d.id, selected: d.address == model.chosenAddress))
         .onHover { hovered = $0 ? d.id : (hovered == d.id ? nil : hovered) }
+    }
+}
+
+private struct ContactOption: View {
+    @ObservedObject var monitor: CallMonitor
+    var body: some View {
+        SettingRow(title: "匹配 Mac 联系人", hint: monitor.contactsDenied ? "请检查系统通讯录权限" : "授权后仅匹配来电号码") {
+            Toggle("匹配联系人", isOn: Binding(get: { monitor.useContacts }, set: monitor.setContacts))
+                .labelsHidden().toggleStyle(.switch).controlSize(.small)
+        }
     }
 }
