@@ -56,6 +56,9 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
     private var panel: NSPanel?
     private var incomingNumber: String?
     private var hf: IOBluetoothHandsFreeDevice?
+    #if HFP_ALERTS
+    private var alerts: HFPAlertSession?
+    #endif
     private var timer: DispatchWorkItem?
     private var expiry: DispatchWorkItem?
     private var retry = RetryPlan()
@@ -117,6 +120,10 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
         control.update(.offline)
         endRing()
         link = nil
+        #if HFP_ALERTS
+        alerts?.close()
+        alerts = nil
+        #endif
         hf?.delegate = nil
         // 未建立通话连接时不主动断开，以免干扰同一手机上的短信同步。
         if let hf, hf.isConnected { hf.disconnect() }
@@ -125,6 +132,37 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
 
     private func connect() {
         guard let target else { return }
+        #if HFP_ALERTS
+        // 这条路径只接收来电事件，不生成 PhoneLink，也不提供手动电话操作。
+        connection = .connecting
+        let session = HFPAlertSession()
+        alerts = session
+        session.onEvent = { [weak self, weak session] event in
+            guard let self, let session, self.alerts === session else { return }
+            switch event {
+            case .ready:
+                self.timer?.cancel()
+                self.timer = nil
+                self.retry = RetryPlan()
+                self.connection = .listening
+            case .ring:
+                if self.connection == .listening { self.showRing(nil) }
+            case .end: self.endRing()
+            case .failed: self.reconnect("来电提醒连接已中断。")
+            case .send: break
+            }
+        }
+        guard session.open(target) else {
+            reconnect("无法打开手机通话服务。")
+            return
+        }
+        let timeout = DispatchWorkItem { [weak self, weak session] in
+            guard let self, let session, self.alerts === session, self.connection == .connecting else { return }
+            self.reconnect("来电提醒握手超时。")
+        }
+        timer = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: timeout)
+        #else
         var channel: UInt8 = 0
         if let record = target.getServiceRecord(for: IOBluetoothSDPUUID(uuid16: 0x111f)),
            record.getRFCOMMChannelID(&channel) == 0, channel > 0 {
@@ -150,6 +188,7 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
         timer = watchdog
         DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: watchdog)
         session.connect()
+        #endif
     }
 
     private func connected(_ session: IOBluetoothHandsFreeDevice) {

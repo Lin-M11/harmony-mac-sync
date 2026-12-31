@@ -11,7 +11,11 @@ import ServiceManagement
 final class AppModel: ObservableObject {
     static let shared = AppModel()
     // V1.4 暂停 HFP。保留旧版开关偏好与通话记录，不在升级时重连。
+    #if HFP_ALERTS
+    static let callsAvailable = true
+    #else
     static let callsAvailable = false
+    #endif
 
     enum LinkState { case off, connecting, connected }
 
@@ -37,9 +41,9 @@ final class AppModel: ObservableObject {
         switch callState {
         case .off: return "来电时在 Mac 上提示"
         case .connecting: return "正在连接通话服务…"
-        case .listening: return "已连接 · 可手动控制"
+        case .listening: return "已连接 · 仅提醒"
         case .retrying: return "未连接 · 等待重试"
-        case .paused: return "未连接 · 打开电话重试"
+        case .paused: return "未连接 · 已暂停重试"
         }
     }
 
@@ -136,7 +140,6 @@ final class AppModel: ObservableObject {
 
     private enum Key {
         static let sms = "smsMonitoring"
-        static let call = "callMonitoring"
         static let address = "deviceAddress"
         static let channel = "deviceChannel"
     }
@@ -148,10 +151,8 @@ final class AppModel: ObservableObject {
             store = Store.open(address: deviceAddress, previous: deviceAddress)
             if store == nil { statusNote = "短信数据库打开失败，请重新选择手机" }
         }
-        if Self.callsAvailable { calls.useStore(store) }
         let saved = UserDefaults.standard.integer(forKey: Key.channel)
         if let id = UInt8(exactly: saved), id > 0 { channelID = id }
-        callMonitoring = Self.callsAvailable && UserDefaults.standard.bool(forKey: Key.call)
         smsMonitoring = UserDefaults.standard.bool(forKey: Key.sms)
         refreshLaunchAtLogin()
 
@@ -162,7 +163,6 @@ final class AppModel: ObservableObject {
 
         // 选过手机、开关也开着，开机就把链路接上
         if !needsSetup && smsMonitoring { start() }
-        if !needsSetup && callMonitoring { startCalls() }
     }
 
     private func onMain(_ work: @escaping () -> Void) {
@@ -177,15 +177,15 @@ final class AppModel: ObservableObject {
         if on { start() } else { stop() }
     }
 
-    func showPhone() {
-        guard !needsSetup else { picking = true; return }
-        PhoneWindowController.shared.show(monitor: calls, deviceName: titleText)
+    func retryAlerts() {
+        guard Self.callsAvailable, callMonitoring else { return }
+        calls.retryNow()
     }
 
     func setCallMonitoring(_ on: Bool) {
         guard Self.callsAvailable else { return }
         callMonitoring = on
-        UserDefaults.standard.set(on, forKey: Key.call)
+        // 仅本次启动生效，不读取或改写 V1.3 的通话开关。
         if on { startCalls() } else { calls.stop() }
     }
 
@@ -226,12 +226,12 @@ final class AppModel: ObservableObject {
             return
         }
         let enableSMS = needsSetup || smsMonitoring || !callMonitoring
+        callMonitoring = false
         CodeClipboard.shared.clearIfOwned()
         stop()
         calls.stop()
         PhoneWindowController.shared.close()
         store = next
-        if Self.callsAvailable { calls.useStore(next) }
         lastSyncAt = nil
         deviceAddress = d.address
         deviceName = d.name
@@ -245,7 +245,6 @@ final class AppModel: ObservableObject {
         statusNote = ""
         refresh()
         setSmsMonitoring(enableSMS)
-        if callMonitoring { startCalls() }
     }
 
     /// 断开：关掉通道，开关也跟着落下来（这个开关就是「要不要连着」）。

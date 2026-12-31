@@ -1,10 +1,16 @@
 #!/bin/zsh
-# 仅连接菜单栏中选定的手机，观察来电事件。
+# 仅连接菜单栏中已配对、已连接的手机。--check 只验证握手，默认等来电。
 set -eu
 cd "$(dirname "$0")"
 tmpdir=$(mktemp -d)
 trap 'rm -f "$tmpdir/hfp_probe"; rmdir "$tmpdir"' EXIT
-echo "请先关闭菜单栏里的通话监听，避免与探针重复连接。"
-echo "探针只观察来电，所有电话操作请在手机上完成。"
-xcrun swiftc -O -framework IOBluetooth hfp_probe.swift -o "$tmpdir/hfp_probe"
-"$tmpdir/hfp_probe"
+echo "请先关闭菜单栏的来电提醒，短信可保持连接。请在手机上处理电话。"
+xcrun swiftc -D HFP_ALERTS -lsqlite3 -parse-as-library \
+    HFPAlerts.swift SMSFeatures.swift SMSStorage.swift HarmonyCore.swift \
+    CallControl.swift CallMonitor.swift PhoneView.swift DesignSystem.swift Tests/CheckIncoming.swift \
+    -o "$tmpdir/hfp_probe"
+if [[ "${1:-}" == --check ]]; then
+    "$tmpdir/hfp_probe"
+else
+    "$tmpdir/hfp_probe" --wait
+fi

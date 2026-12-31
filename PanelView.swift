@@ -89,15 +89,14 @@ struct PanelView: View {
                 .help("只影响新通知和菜单栏，消息记录仍显示原文")
             }
             if AppModel.callsAvailable {
-                SettingRow(title: "通话监听", hint: model.callHint) {
+                SettingRow(title: "来电提醒（实验）", hint: model.callHint) {
+                    if model.callState.canRetry {
+                        PanelButton(title: "重试", fillWidth: false) { model.retryAlerts() }
+                    }
                     HSSwitch(isOn: Binding(get: { model.callMonitoring },
                                            set: { model.setCallMonitoring($0) }))
-                }
-                SettingRow(title: "电话", hint: "拨号、接听与最近通话") {
-                    PanelButton(title: "打开…", kind: .plain, fillWidth: false) {
-                        dismissMenuBarPanel()
-                        model.showPhone()
-                    }
+                        .accessibilityLabel("来电提醒")
+                        .help("只提醒，不控制电话。退出应用或更换手机后关闭。")
                 }
             }
             SettingRow(title: "开机自启", hint: "登录后在菜单栏待命") {

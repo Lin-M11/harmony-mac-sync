@@ -5,6 +5,7 @@ import SQLite3
 struct Regression {
     @MainActor
     static func main() async throws {
+        testHFPAlerts()
         try baseline()
         try testSMSFeatures()
         try await testSearch()
