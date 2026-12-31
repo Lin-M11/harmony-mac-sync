@@ -77,12 +77,34 @@ struct LocalCall: Identifiable, Codable {
     private(set) var suffix: String
     var result: String
 
+    // 旧记录保留原始文本。新来电用枚举判断结果，避免把显示文案写进状态转换。
+    enum Outcome: String {
+        case missed = "未接"
+        case answered = "已接通"
+        case unconfirmed = "拒接未确认"
+        case declined = "已拒接"
+        case ambiguous = "多路或状态不明"
+        case interrupted = "监听中断"
+    }
+    var outcome: Outcome? {
+        get { Outcome(rawValue: result) }
+        set { if let newValue { result = newValue.rawValue } }
+    }
+
     init(phase: CallPhase, number: String? = nil) {
         started = Date()
         direction = phase == .incoming ? "来电" : (phase == .outgoing ? "去电" : "通话")
         result = phase == .active ? "已接通" : "未接通"
         suffix = ""
         mask(number)
+    }
+
+    func matches(_ search: String) -> Bool {
+        search.split(whereSeparator: \.isWhitespace).allSatisfy { term in
+            [direction, result, suffix.isEmpty ? "未知号码" : "尾号" + suffix].contains {
+                $0.localizedCaseInsensitiveContains(String(term))
+            }
+        }
     }
 
     mutating func setDialedSuffix(_ value: String?) {
@@ -102,9 +124,11 @@ extension Store {
             guard let json = state("calls_v1") else { return [] }
             return (try? JSONDecoder().decode([LocalCall].self, from: Data(json.utf8))) ?? []
         }
-        set {
-            guard let data = try? JSONEncoder().encode(Array(newValue.prefix(50))) else { return }
-            setState("calls_v1", String(decoding: data, as: UTF8.self))
-        }
+        set { _ = saveCalls(newValue) }
+    }
+
+    func saveCalls(_ values: [LocalCall]) -> Bool {
+        guard let data = try? JSONEncoder().encode(Array(values.prefix(50))) else { return false }
+        return setState("calls_v1", String(decoding: data, as: UTF8.self))
     }
 }

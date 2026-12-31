@@ -32,7 +32,12 @@ struct CallCheck {
     private var row: IncomingIdentity?
     private(set) var current: IncomingIdentity?
     private(set) var ticket = UUID()
-    private var unsafe = false
+    private var decline: (ring: UUID, started: TimeInterval)?
+    var waitingForReply: Bool { pending != nil || decline != nil }
+
+    func needsNewSession(at now: TimeInterval, idle: Bool) -> Bool {
+        idle && waitingForReply && now - (decline?.started ?? started) >= 5
+    }
 
     mutating func end() {
         ticket = UUID()
@@ -47,7 +52,7 @@ struct CallCheck {
     }
 
     private mutating func query(now: TimeInterval, verify: Bool) -> Action? {
-        guard pending == nil, !unsafe else { return nil }
+        guard !waitingForReply else { return nil }
         pending = ticket
         started = now
         verifying = verify
@@ -80,16 +85,23 @@ struct CallCheck {
             let same = current == row
             end()
             guard same else { return .blocked }
-            // CHUP 的响应无请求编号，发送后等待单独的结果。
-            unsafe = true
             return .decline
         }
         current = row
         return .identified(row)
     }
 
-    mutating func completeDecline(_ line: String) {
-        if unsafe && (line == "OK" || line == "ERROR" || line.hasPrefix("+CME ERROR")) { unsafe = false }
+    // CHUP 的响应没有请求编号。只有实际发出指令才占用队列，切换来电后只消费旧响应。
+    mutating func sentDecline(ring: UUID, now: TimeInterval) {
+        decline = (ring, now)
+    }
+
+    mutating func completeDecline(_ line: String, ring: UUID, now: TimeInterval) -> Bool {
+        guard let request = decline, line == "OK" || line == "ERROR" || line.hasPrefix("+CME ERROR") else {
+            return false
+        }
+        decline = nil
+        return line == "OK" && request.ring == ring && (0...4).contains(now - request.started)
     }
 }
 
@@ -104,14 +116,21 @@ enum CallerContacts {
         return text
     }
 
+    static func uniqueMatch(_ phone: String, in contacts: [CNContact]) -> CNContact? {
+        guard let expected = key(phone) else { return nil }
+        let matches = contacts.filter { contact in
+            contact.phoneNumbers.contains { key($0.value.stringValue) == expected }
+        }
+        return matches.count == 1 ? matches[0] : nil
+    }
+
     static func lookup(_ phone: String, completion: @escaping (String?) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             let predicate = CNContact.predicateForContacts(matching: CNPhoneNumber(stringValue: phone))
             let keys: [CNKeyDescriptor] = [CNContactPhoneNumbersKey as CNKeyDescriptor,
                 CNContactFormatter.descriptorForRequiredKeys(for: .fullName)]
-            let matches = (try? CNContactStore().unifiedContacts(matching: predicate, keysToFetch: keys))?
-                .filter { contact in contact.phoneNumbers.contains { key($0.value.stringValue) == key(phone) } } ?? []
-            let name = matches.count == 1 ? CNContactFormatter.string(from: matches[0], style: .fullName) : nil
+            let contacts = (try? CNContactStore().unifiedContacts(matching: predicate, keysToFetch: keys)) ?? []
+            let name = uniqueMatch(phone, in: contacts).flatMap { CNContactFormatter.string(from: $0, style: .fullName) }
             DispatchQueue.main.async { completion(name) }
         }
     }

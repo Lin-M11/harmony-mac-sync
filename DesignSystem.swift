@@ -216,6 +216,9 @@ struct HSSwitch: View {
             .opacity(enabled ? 1 : 0.5)
             .accessibilityElement()
             .accessibilityAddTraits(isOn ? [.isToggle, .isSelected] : .isToggle)
+            .accessibilityValue(isOn ? "开" : "关")
+            .accessibilityAction { if enabled { isOn.toggle() } }
+            .disabled(!enabled)
     }
 }
 

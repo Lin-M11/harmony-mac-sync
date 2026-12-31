@@ -411,6 +411,9 @@ final class Store {
           received_at  INTEGER NOT NULL,
           notified_at  INTEGER
         );
+        CREATE INDEX IF NOT EXISTS message_sender ON message(peer_number, id DESC);
+        CREATE TABLE IF NOT EXISTS local_unread (message_id INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS pinned_sender (number TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS sync_state (
           key   TEXT PRIMARY KEY,
           value TEXT
@@ -511,13 +514,14 @@ final class Store {
         return String(cString: c)
     }
 
-    func setState(_ key: String, _ value: String) {
+    @discardableResult
+    func setState(_ key: String, _ value: String) -> Bool {
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
-        guard sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO sync_state (key, value) VALUES (?, ?)", -1, &stmt, nil) == SQLITE_OK else { return }
-        sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_text(stmt, 2, value, -1, SQLITE_TRANSIENT)
-        sqlite3_step(stmt)
+        guard sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO sync_state (key, value) VALUES (?, ?)", -1, &stmt, nil) == SQLITE_OK,
+              sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT) == SQLITE_OK,
+              sqlite3_bind_text(stmt, 2, value, -1, SQLITE_TRANSIENT) == SQLITE_OK else { return false }
+        return sqlite3_step(stmt) == SQLITE_DONE
     }
 
     // MARK: 查询（界面用）
@@ -1194,7 +1198,10 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate, IOBluetoothDeviceA
         pendingOpen = nil
         awaitingBase = false
         awaiting = false
-        if let old { _ = old.close() }
+        if let old {
+            _ = old.setDelegate(nil)
+            _ = old.close()
+        }
         phase = .idle
         emit("已断开链路")
         onLinkChange?(false)
@@ -1228,7 +1235,10 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate, IOBluetoothDeviceA
         pendingOpen = nil
         awaitingBase = false
         awaiting = false
-        if let old { _ = old.close() }
+        if let old {
+            _ = old.setDelegate(nil)
+            _ = old.close()
+        }
 
         connectAttempt += 1
         let attempt = connectAttempt

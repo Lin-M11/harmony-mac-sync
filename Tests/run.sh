@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 temp=$(mktemp -d)
 trap 'rm -f "$temp/regression"; rmdir "$temp"' EXIT
 xcrun swiftc -D REGRESSION -D HFP_ALERTS -parse-as-library -lsqlite3 \
-    CallerID.swift HFPAlerts.swift Tests/HFPTests.swift HarmonyCore.swift SMSFeatures.swift SMSStorage.swift CallControl.swift CallMonitor.swift PhoneView.swift DesignSystem.swift Tests/SMSTests.swift Tests/PhoneTests.swift Tests/Regression.swift \
+    AppModel.swift CallerID.swift HFPAlerts.swift Tests/HFPTests.swift HarmonyCore.swift SMSFeatures.swift SMSStorage.swift CallControl.swift CallMonitor.swift PhoneView.swift DesignSystem.swift Tests/SMSTests.swift Tests/PhoneTests.swift Tests/Regression.swift \
     -o "$temp/regression"
 "$temp/regression"
 if grep -En '\.(acceptCallOnPhone|connectSCO|transferAudioToComputer|transferAudioToPhone)\(' *.swift; then

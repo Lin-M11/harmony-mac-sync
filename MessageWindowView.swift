@@ -42,19 +42,24 @@ func dismissMenuBarPanel() {
     w.orderOut(nil)
 }
 
-/// 消息记录窗口：只读浏览 + 关键字搜索 + 时间范围筛选 + 验证码一键复制。
+/// 消息记录窗口。未读和置顶仅在本机生效。
 struct MessageWindowView: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
         // 同库行号在不同设备间可能重复。切换手机时销毁旧搜索、滚动位置和复制反馈。
-        MessageList().id(model.chosenAddress)
+        MessageList(sourceStore: model.store).id(model.chosenAddress)
     }
 }
 
 private struct MessageList: View {
     @EnvironmentObject private var model: AppModel
+    let sourceStore: Store?
     @State private var keyword = ""
+    @State private var unreadOnly = false
+    @State private var sender: String?
+    @State private var readThrough: Int64?
+    @State private var copyFeedback: String?
     @State private var span: Span = .all
     @State private var codesOnly = false
     @State private var history = MessageHistory()
@@ -73,7 +78,8 @@ private struct MessageList: View {
 
     private var request: Request {
         let source = model.store.map { MessageHistory.Source(path: $0.path, count: model.totalCount) }
-        let filter = MessageFilter(keyword: keyword, since: span.since, codesOnly: codesOnly)
+        let filter = MessageFilter(keyword: keyword, since: span.since, codesOnly: codesOnly,
+                                   sender: sender, unread: unreadOnly ? model.inbox.unread : nil)
         return Request(source: source, filter: filter, revision: revision)
     }
 
@@ -118,6 +124,18 @@ private struct MessageList: View {
                minHeight: 360, idealHeight: 520)
         .background(Color.hsCanvas)
         .task(id: query) { await reload(query) }
+        .onChange(of: model.inbox.pins) { _, _ in
+            if let sender, !model.inbox.pinned(sender) { self.sender = nil }
+        }
+        .alert("未能更新短信状态", isPresented: $model.inboxError) {
+            Button("好", role: .cancel) {}
+        } message: { Text("请检查数据库是否可用，再重试。") }
+        .confirmationDialog("将这台手机在 Mac 上的全部短信标为已读？包括筛选外的短信。",
+                            isPresented: Binding(get: { readThrough != nil }, set: { if !$0 { readThrough = nil } }),
+                            titleVisibility: .visible, presenting: readThrough) { limit in
+            Button("全部标为已读") { model.changeInbox(.readThrough(limit), in: sourceStore) }
+            Button("取消", role: .cancel) {}
+        }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
             revision += 1
         }
@@ -132,14 +150,19 @@ private struct MessageList: View {
                     .font(.hsWindowTitle)
                     .foregroundStyle(Color.hsInk)
                 Spacer(minLength: HS.s2)
+                Toggle("未读 \(model.inbox.unread.count)", isOn: $unreadOnly)
+                    .toggleStyle(.checkbox).font(.hsCaption).tint(Color.hsAccent)
+                    .help("只看在这台 Mac 上未读的短信")
                 Toggle("只看验证码", isOn: $codesOnly)
                     .toggleStyle(.checkbox)
                     .font(.hsCaption)
                     .tint(Color.hsAccent)
-                Text("共 \(days.reduce(0) { $0 + $1.messages.count }) 条")
-                    .font(.hsCaption)
-                    .monospacedDigit()
-                    .foregroundStyle(Color.hsInk3)
+                Button { readThrough = model.inbox.unread.max() } label: {
+                    Image(systemName: "checkmark.circle").frame(width: 22, height: 22)
+                }
+                .disabled(model.inbox.unread.isEmpty)
+                .buttonStyle(.plain)
+                .help("全部标为已读").accessibilityLabel("全部标为已读")
             }
 
             HStack(spacing: HS.s3) {
@@ -150,11 +173,60 @@ private struct MessageList: View {
                     }
                 }
             }
+            if !model.inbox.pins.isEmpty { pinnedSenders }
+            HStack(spacing: HS.s2) {
+                Text("共 \(days.reduce(0) { $0 + $1.messages.count }) 条")
+                    .monospacedDigit().foregroundStyle(Color.hsInk3)
+                Spacer()
+                Button {
+                    if let code = MessageHistory.latestCode(in: days, at: Date()) {
+                        copyFeedback = CodeClipboard.shared.copy(code) ? "已复制" : "复制失败"
+                    } else { copyFeedback = "近 5 分钟没有验证码" }
+                } label: {
+                    Label(copyFeedback ?? "复制最新验证码  ⇧⌘C", systemImage: "doc.on.doc")
+                }
+                .disabled(loading || displayedFilter != request.filter)
+                .buttonStyle(.plain).foregroundStyle(Color.hsAccent)
+                .keyboardShortcut("c", modifiers: [.command, .shift])
+                .help("仅复制当前结果中近 5 分钟的最新验证码，60 秒后自动清理")
+                .task(id: copyFeedback) {
+                    guard copyFeedback != nil else { return }
+                    try? await Task.sleep(for: .seconds(2))
+                    if !Task.isCancelled { copyFeedback = nil }
+                }
+            }.font(.hsCaption)
         }
         .padding(.horizontal, HS.s4)
         .padding(.top, HS.s5)
         .padding(.bottom, HS.s3)
         .background(Color.hsChrome)
+    }
+
+    private var pinnedSenders: some View {
+        HStack(spacing: HS.s2) {
+            Image(systemName: "pin.fill").foregroundStyle(Color.hsInk3)
+                .accessibilityLabel("已置顶发件人")
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: HS.s2) {
+                    ForEach(model.inbox.pins) { item in
+                        let active = sender == item.number
+                        Button { sender = active ? nil : item.number } label: {
+                            Text(item.name).lineLimit(1).truncationMode(.middle)
+                                .frame(maxWidth: 136)
+                                .foregroundStyle(active ? Color.hsOnAccent : Color.hsAccent)
+                                .padding(.horizontal, 10).padding(.vertical, 4)
+                                .background(active ? Color.hsAccent : Color.hsAccentSoft, in: Capsule())
+                        }
+                        .buttonStyle(.plain).help(item.number)
+                        .accessibilityAddTraits(active ? .isSelected : [])
+                        .contextMenu {
+                            Button("取消置顶") { model.changeInbox(.pin(item.number, false), in: sourceStore) }
+                        }
+                    }
+                }
+            }.fixedSize(horizontal: false, vertical: true)
+            if sender != nil { Button("全部发件人") { sender = nil }.buttonStyle(.plain) }
+        }.font(.hsCaption)
     }
 
     private var searchField: some View {
@@ -228,7 +300,11 @@ private struct MessageList: View {
                 ForEach(days) { g in
                     Section {
                         ForEach(g.messages) { m in
-                            MessageRow(message: m, terms: displayedFilter?.terms ?? [])
+                            MessageRow(message: m, terms: displayedFilter?.terms ?? [],
+                                       unread: model.inbox.unread.contains(m.id),
+                                       pinned: model.inbox.pinned(m.peerNumber)) { action in
+                                model.changeInbox(action, in: sourceStore)
+                            }
                             HairLine()
                         }
                     } header: {
@@ -270,6 +346,8 @@ private struct MessageList: View {
                 PanelButton(title: "显示全部短信", fillWidth: false) {
                     keyword = ""
                     codesOnly = false
+                    unreadOnly = false
+                    sender = nil
                     span = .all
                 }
             }
@@ -322,6 +400,13 @@ private struct MessageList: View {
 struct MessageRow: View {
     let message: StoredMessage
     let terms: [String]
+    let unread: Bool
+    let pinned: Bool
+    let change: (Store.InboxAction) -> Void
+
+    private var readTitle: String { unread ? "标为已读" : "标为未读" }
+    private var pinTitle: String { pinned ? "取消置顶" : "置顶发件人" }
+    private var canPin: Bool { !message.peerNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     private func highlighted(_ text: String) -> Text {
         guard !terms.isEmpty else { return Text(text) }
@@ -343,7 +428,7 @@ struct MessageRow: View {
     var body: some View {
         HStack(alignment: .top, spacing: HS.s3) {
             VStack(alignment: .leading, spacing: 1) {
-                highlighted(message.displayName)
+                highlighted(message.displayName.isEmpty ? "未知发件人" : message.displayName)
                     .font(.hsBodyStrong)
                     .foregroundStyle(Color.hsInk)
                     .lineLimit(1)
@@ -355,6 +440,20 @@ struct MessageRow: View {
                         .foregroundStyle(Color.hsInk3)
                         .lineLimit(1)
                 }
+                HStack(spacing: HS.s2) {
+                    Button { change(.unread(message.id, !unread)) } label: {
+                        Image(systemName: unread ? "envelope.badge.fill" : "envelope.open")
+                            .frame(width: 22, height: 22)
+                            .foregroundStyle(unread ? Color.hsAccent : Color.hsInk3)
+                    }.help(readTitle).accessibilityLabel(readTitle)
+                    if canPin {
+                        Button { change(.pin(message.peerNumber, !pinned)) } label: {
+                            Image(systemName: pinned ? "pin.fill" : "pin")
+                                .frame(width: 22, height: 22)
+                                .foregroundStyle(pinned ? Color.hsAccent : Color.hsInk3)
+                        }.help(pinTitle).accessibilityLabel(pinTitle)
+                    }
+                }.buttonStyle(.plain).font(.hsCaption)
             }
             .frame(width: 108, alignment: .leading)
 
@@ -378,7 +477,14 @@ struct MessageRow: View {
         .padding(.horizontal, HS.s4)
         .padding(.vertical, HS.s3)
         .background(hovered ? Color.hsHover : Color.clear)
+        .overlay(alignment: .leading) {
+            if unread { Rectangle().fill(Color.hsAccent).frame(width: 3) }
+        }
         .onHover { hovered = $0 }
+        .contextMenu {
+            Button(readTitle) { change(.unread(message.id, !unread)) }
+            if canPin { Button(pinTitle) { change(.pin(message.peerNumber, !pinned)) } }
+        }
     }
 
     static func clock(_ d: Date) -> String {

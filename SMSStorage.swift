@@ -55,11 +55,23 @@ extension Store {
         return false
     }
 
+    /// 仅用于用户明确指定的 CLI --reset。行号可能复用，未读标记须与短信一并清空。
+    func resetDeviceData() -> Bool {
+        transaction {
+            exec("""
+            DELETE FROM local_unread;
+            DELETE FROM pinned_sender;
+            DELETE FROM seen_handle;
+            DELETE FROM message;
+            DELETE FROM sync_state;
+            """)
+        }
+    }
+
     func bootstrap(_ page: [Sms]) -> Bool {
         transaction {
             guard page.allSatisfy({ remember($0.handle, stamp: $0.datetime) }) else { return false }
-            setState("bootstrap_at", String(Int(Date().timeIntervalSince1970)))
-            return state("bootstrap_at") != nil
+            return setState("bootstrap_at", String(Int(Date().timeIntervalSince1970)))
         }
     }
 
@@ -69,7 +81,10 @@ extension Store {
         let ok = transaction {
             for m in batch where !isSeen(m.handle) {
                 guard saveMessage(m) else { return false }
-                if sqlite3_changes(db) == 1 { inserted.append(m) }
+                if sqlite3_changes(db) == 1 {
+                    guard exec("INSERT OR IGNORE INTO local_unread VALUES (last_insert_rowid())") else { return false }
+                    inserted.append(m)
+                }
                 guard remember(m.handle, stamp: m.datetime) else { return false }
             }
             return true
@@ -144,4 +159,76 @@ func isEmptyListing(_ raw: String) -> Bool {
     if text[..<end].last == "/" { return true }
     let body = text[text.index(after: end)...].trimmingCharacters(in: .whitespacesAndNewlines)
     return body.hasPrefix("</map-msg-listing>")
+}
+
+/// 本机阅读状态与手机、系统通知相互独立。旧短信没有未读行，升级时自然视为已读。
+struct InboxState: Equatable {
+    struct Pin: Identifiable, Equatable {
+        let number: String
+        let name: String
+        var id: String { number }
+    }
+    var unread = Set<Int64>()
+    var pins: [Pin] = []
+
+    func pinned(_ number: String) -> Bool { pins.contains { $0.number == number } }
+}
+
+extension Store {
+    enum InboxAction {
+        case unread(Int64, Bool)
+        case readThrough(Int64)
+        case pin(String, Bool)
+    }
+
+    func inboxState() -> InboxState? {
+        var state = InboxState()
+        var unread: OpaquePointer?
+        defer { sqlite3_finalize(unread) }
+        guard sqlite3_prepare_v2(db, "SELECT message_id FROM local_unread", -1, &unread, nil) == SQLITE_OK else { return nil }
+        var rc = sqlite3_step(unread)
+        while rc == SQLITE_ROW {
+            state.unread.insert(sqlite3_column_int64(unread, 0))
+            rc = sqlite3_step(unread)
+        }
+        guard rc == SQLITE_DONE else { return nil }
+        let sql = """
+            SELECT p.number, (SELECT peer_name FROM message WHERE peer_number = p.number ORDER BY id DESC LIMIT 1)
+            FROM pinned_sender p ORDER BY p.rowid DESC
+            """
+        var pins: OpaquePointer?
+        defer { sqlite3_finalize(pins) }
+        guard sqlite3_prepare_v2(db, sql, -1, &pins, nil) == SQLITE_OK else { return nil }
+        rc = sqlite3_step(pins)
+        while rc == SQLITE_ROW {
+            guard let raw = sqlite3_column_text(pins, 0) else { return nil }
+            let number = String(cString: raw)
+            let name = sqlite3_column_text(pins, 1).map { String(cString: $0) } ?? ""
+            state.pins.append(.init(number: number, name: name.isEmpty ? number : name))
+            rc = sqlite3_step(pins)
+        }
+        return rc == SQLITE_DONE ? state : nil
+    }
+
+    func changeInbox(_ action: InboxAction) -> Bool {
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        let sql: String
+        switch action {
+        case .unread(_, true): sql = "INSERT OR IGNORE INTO local_unread SELECT id FROM message WHERE id = ?"
+        case .unread(_, false): sql = "DELETE FROM local_unread WHERE message_id = ?"
+        case .readThrough: sql = "DELETE FROM local_unread WHERE message_id <= ?"
+        case .pin(_, true): sql = "INSERT OR IGNORE INTO pinned_sender SELECT peer_number FROM message WHERE peer_number = ? LIMIT 1"
+        case .pin(_, false): sql = "DELETE FROM pinned_sender WHERE number = ?"
+        }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
+        switch action {
+        case .unread(let id, _), .readThrough(let id):
+            guard sqlite3_bind_int64(stmt, 1, id) == SQLITE_OK else { return false }
+        case .pin(let number, _):
+            guard !number.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  sqlite3_bind_text(stmt, 1, number, -1, SQLITE_TRANSIENT) == SQLITE_OK else { return false }
+        }
+        return sqlite3_step(stmt) == SQLITE_DONE
+    }
 }

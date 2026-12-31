@@ -6,11 +6,14 @@ import AppKit
 /// 宽度固定 300。分区之间用 1px 分隔线，不用卡片——面板本身就是一张面。
 struct PanelView: View {
     @EnvironmentObject private var model: AppModel
+    @State private var showingSettings = false
 
     var body: some View {
         VStack(spacing: 0) {
             if model.picking {
                 DevicePickerView()
+            } else if showingSettings {
+                settings
             } else {
                 head
                 HairLine()
@@ -23,7 +26,16 @@ struct PanelView: View {
         }
         .frame(width: 300)
         .background(Color.hsSurface)
-        .onAppear { model.scanPairedDevices() }
+        .onAppear {
+            if model.picking { model.scanPairedDevices() }
+            model.refreshLaunchAtLogin()
+        }
+        .onChange(of: model.picking) { _, picking in
+            if picking {
+                showingSettings = false
+                model.scanPairedDevices()
+            }
+        }
     }
 
     // MARK: 头部
@@ -52,6 +64,12 @@ struct PanelView: View {
             Spacer(minLength: HS.s2)
 
             StateChip(kind: model.stateChip, text: model.stateLabel)
+            Button { showingSettings = true } label: {
+                Image(systemName: "gearshape").frame(width: 22, height: 22)
+            }
+            .buttonStyle(.plain).foregroundStyle(Color.hsInk2)
+            .help("设置").accessibilityLabel("设置")
+            .keyboardShortcut(",", modifiers: .command)
         }
         .padding(.horizontal, HS.s4)
         .padding(.vertical, HS.s3)
@@ -78,6 +96,38 @@ struct PanelView: View {
                                        set: { model.setSmsMonitoring($0) }))
                     .accessibilityLabel("短信监听")
             }
+            if AppModel.callsAvailable {
+                SettingRow(title: "来电提醒（实验）", hint: model.callHint) {
+                    if model.callState.canRetry {
+                        PanelButton(title: "重试", fillWidth: false) { model.retryAlerts() }
+                    }
+                    HSSwitch(isOn: Binding(get: { model.callMonitoring },
+                                           set: { model.setCallMonitoring($0) }))
+                        .accessibilityLabel("来电提醒")
+                        .help("退出或更换手机后关闭。")
+                }
+                if !model.needsSetup {
+                    HistoryOption(monitor: model.calls, deviceName: model.deviceName)
+                }
+            }
+        }
+    }
+
+    private var settings: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: HS.s3) {
+                Button { showingSettings = false } label: {
+                    Image(systemName: "chevron.left").frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain).keyboardShortcut(.escape, modifiers: [])
+                .accessibilityLabel("返回主面板")
+                Text("设置").font(.hsSectionTitle)
+                Spacer()
+                Text("V" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""))
+                    .font(.hsCaption).foregroundStyle(Color.hsInk3)
+            }
+            .padding(.horizontal, HS.s4).padding(.vertical, HS.s3)
+            HairLine()
             SettingRow(title: "短信预览", hint: "通知和菜单栏") {
                 Picker("短信预览", selection: $model.preview) {
                     ForEach(SMSPreview.allCases, id: \.self) { mode in
@@ -89,16 +139,7 @@ struct PanelView: View {
                 .help("只影响新通知和菜单栏，消息记录仍显示原文")
             }
             if AppModel.callsAvailable {
-                SettingRow(title: "来电提醒（实验）", hint: model.callHint) {
-                    if model.callState.canRetry {
-                        PanelButton(title: "重试", fillWidth: false) { model.retryAlerts() }
-                    }
-                    HSSwitch(isOn: Binding(get: { model.callMonitoring },
-                                           set: { model.setCallMonitoring($0) }))
-                        .accessibilityLabel("来电提醒")
-                        .help("退出或更换手机后关闭。")
-                }
-                if model.callMonitoring { ContactOption(monitor: model.calls) }
+                ContactOption(monitor: model.calls, enabled: model.callMonitoring)
             }
             SettingRow(title: "开机自启", hint: "登录后在菜单栏待命") {
                 HSSwitch(isOn: Binding(get: { model.launchAtLogin },
@@ -107,7 +148,6 @@ struct PanelView: View {
             }
             SettingRow(title: "手机", hint: model.deviceName.isEmpty ? "尚未选择" : model.deviceName) {
                 PanelButton(title: "更换…", kind: .plain, fillWidth: false) {
-                    model.scanPairedDevices()
                     model.picking = true
                 }
             }
@@ -123,6 +163,9 @@ struct PanelView: View {
                     .font(.hsBodyStrong)
                     .foregroundStyle(Color.hsInk)
                 Spacer(minLength: HS.s2)
+                if !model.inbox.unread.isEmpty {
+                    Text("\(model.inbox.unread.count) 未读").font(.hsCaption).foregroundStyle(Color.hsAccent)
+                }
                 Text("共 \(model.totalCount) 条")
                     .font(.hsCaption)
                     .monospacedDigit()
@@ -157,6 +200,10 @@ struct PanelView: View {
         let content = model.preview.content(sender: m.displayName, body: m.body)
         return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: HS.s2) {
+                if model.inbox.unread.contains(m.id) {
+                    Circle().fill(Color.hsAccent).frame(width: 6, height: 6)
+                        .accessibilityLabel("未读")
+                }
                 Text(content.title)
                     .font(.hsCaption)
                     .foregroundStyle(Color.hsInk)
@@ -188,7 +235,9 @@ struct PanelView: View {
 
     private var foot: some View {
         HStack(spacing: HS.s2) {
-            if model.picking {
+            if showingSettings {
+                PanelButton(title: "完成", kind: .primary) { showingSettings = false }
+            } else if model.picking {
                 Spacer()
             } else {
                 connectionActions
@@ -214,7 +263,6 @@ struct PanelView: View {
                 if model.smsMonitoring || model.callMonitoring {
                     model.disconnect()
                 } else {
-                    model.scanPairedDevices()
                     model.picking = true
                 }
             }
@@ -320,10 +368,28 @@ struct DevicePickerView: View {
 
 private struct ContactOption: View {
     @ObservedObject var monitor: CallMonitor
+    let enabled: Bool
+
     var body: some View {
-        SettingRow(title: "匹配 Mac 联系人", hint: monitor.contactsDenied ? "请检查系统通讯录权限" : "授权后仅匹配来电号码") {
-            Toggle("匹配联系人", isOn: Binding(get: { monitor.useContacts }, set: monitor.setContacts))
-                .labelsHidden().toggleStyle(.switch).controlSize(.small)
+        let hint = !enabled ? "请先开启来电提醒" : (monitor.contactsDenied ? "请检查系统通讯录权限" : "授权后仅匹配本次来电")
+        SettingRow(title: "匹配 Mac 联系人", hint: hint) {
+            HSSwitch(isOn: Binding(get: { monitor.useContacts }, set: monitor.setContacts), enabled: enabled)
+                .accessibilityLabel("匹配 Mac 联系人")
+        }
+    }
+}
+
+private struct HistoryOption: View {
+    @ObservedObject var monitor: CallMonitor
+    let deviceName: String
+
+    var body: some View {
+        let hint = monitor.keepHistory ? "本机保留最近 50 条" : "未开启记录"
+        SettingRow(title: "来电记录", hint: monitor.historyError.isEmpty ? hint : "保存失败，请查看详情") {
+            PanelButton(title: "打开…", fillWidth: false) {
+                dismissMenuBarPanel()
+                PhoneWindowController.shared.show(monitor: monitor, deviceName: deviceName)
+            }
         }
     }
 }

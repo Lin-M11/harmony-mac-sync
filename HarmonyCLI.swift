@@ -251,9 +251,7 @@ struct HarmonyCLI {
         guard let store = Store.open(address: target, previous: previous) else { exit(1) }
 
         if reset {
-            guard store.transaction({
-                store.exec("DELETE FROM seen_handle; DELETE FROM message; DELETE FROM sync_state;")
-            }) else { exit(1) }
+            guard store.resetDeviceData() else { exit(1) }
             emit("已清空本地记录")
         }
 

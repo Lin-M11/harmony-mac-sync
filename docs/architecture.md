@@ -11,7 +11,9 @@ flowchart LR
     Pull --> DB[(按设备分库)]
     DB --> Notify[系统通知]
     DB --> Window[消息记录]
-    Phone -.->|HFP 信令| Call[V1.4 暂停]
+    Phone -.->|HFP 信令| Call[实验版来电浮窗]
+    Call -.->|用户开启记录| DB
+    Window -->|本机未读与置顶| DB
 ```
 
 ## 源码入口
@@ -21,9 +23,9 @@ flowchart LR
 | 生命周期 | [HarmonyApp.swift](../HarmonyApp.swift) 与 [AppModel.swift](../AppModel.swift) 管理菜单栏、设备选择和独立开关。 |
 | 短信 | [HarmonyCore.swift](../HarmonyCore.swift) 处理 MAP、MNS、断线重连、正文和系统通知。[SMSStorage.swift](../SMSStorage.swift) 负责设备分库、分页、事务与通知回写。 |
 | 短信交互 | [SMSFeatures.swift](../SMSFeatures.swift) 负责验证码、预览脱敏、剪贴板和后台搜索。 |
-| 来电（暂停） | [CallMonitor.swift](../CallMonitor.swift) 监听 HFP 并复核手机状态。[控制逻辑](../CallControl.swift) 限制操作并保存脱敏历史。[电话窗口](../PhoneView.swift) 提供手动控制与拨号确认。 |
+| 来电实验版 | [HFPAlerts.swift](../HFPAlerts.swift) 选择 RFCOMM 通道并处理指示器。[CallerID.swift](../CallerID.swift) 匹配号码和复核拒接请求。[CallMonitor.swift](../CallMonitor.swift) 处理提醒和状态变化。[本机记录](../CallControl.swift) 在[来电窗口](../PhoneView.swift)中按尾号或结果筛选。 |
 | 界面 | [菜单栏](../PanelView.swift)、[历史窗口](../MessageWindowView.swift)、[组件](../DesignSystem.swift) 和 [设计规范](../DESIGN.md)。 |
-| 诊断 | [命令行入口](../HarmonyCLI.swift)、[来电探针](../hfp_probe.swift)、[离线回归](../Tests/Regression.swift)。 |
+| 诊断 | [命令行入口](../HarmonyCLI.swift)、[来电探针](../Tests/CheckIncoming.swift)、[离线回归](../Tests/Regression.swift)。 |
 
 设备配对由操作系统管理。蓝牙地址用于选择设备，OBEX Connection ID 用于关联会话，内部 token 计数器用于丢弃过期的超时回调。短信验证码只用于展示与手动复制。
 

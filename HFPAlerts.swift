@@ -34,7 +34,10 @@ struct HFPIndicators {
         case values = "AT+CIND?"
         case subscribe = "AT+CMER=3,0,0,1"
     }
-    enum Event: Equatable { case send(Command), ready, ring, end, failed, response(String), unsafe }
+    enum Event: Equatable {
+        case send(Command), ready, ring, end, failed, response(String), unsafe
+        case active, outgoing, declineSent, declineAccepted
+    }
 
     private var pending: Command? = .features
     private var answered = false
@@ -45,6 +48,7 @@ struct HFPIndicators {
     private var active = false
     private var held = false
     private var ringing = false
+    var idle: Bool { pending == nil && setup == 0 && !active && !held && !failed }
     var safeToCheck: Bool { ringing && !active && !held && names.contains("callheld") && !failed }
 
     mutating func feed(_ data: [UInt8]) -> [Event] {
@@ -78,8 +82,15 @@ struct HFPIndicators {
         if line.hasPrefix("+CIEV:") {
             guard let pair = numbers(line), pair.count == 2, pair[0] > 0, pair[0] <= names.count else { return [] }
             switch names[pair[0] - 1] {
-            case "callsetup": setup = pair[1]
-            case "call": active = pair[1] != 0
+            case "callsetup":
+                guard pair[1] <= 3 else { return [.unsafe] }
+                setup = pair[1]
+                if pending == nil && pair[1] >= 2 { return update() + [.outgoing] }
+            case "call":
+                guard pair[1] <= 1 else { return [.unsafe] }
+                let previouslyActive = active
+                active = pair[1] == 1
+                if pending == nil && active && !previouslyActive { return update() + [.active] }
             case "callheld":
                 held = pair[1] != 0
                 if held { return [.unsafe] }
@@ -149,6 +160,8 @@ final class HFPAlertSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
     private var parser = HFPIndicators()
     private var opened = false
     private var check = CallCheck()
+    private var ringID = UUID()
+    private var watchdog: DispatchWorkItem?
     var onIdentity: ((UUID, IncomingIdentity?) -> Void)?
     var onEvent: ((HFPIndicators.Event) -> Void)?
 
@@ -162,6 +175,8 @@ final class HFPAlertSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
     }
 
     func close() {
+        watchdog?.cancel()
+        watchdog = nil
         onEvent = nil
         onIdentity = nil
         check.end()
@@ -187,9 +202,27 @@ final class HFPAlertSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
         if channel.writeSync(&bytes, length: length) != kIOReturnSuccess { onEvent?(.failed) }
     }
 
+    // 未收到终结符的指令不能直接丢弃，否则迟到的 OK 可能被下一次查询误用。
+    // 只在手机已空闲时重建信令连接。绝不补发拒接，也不在响铃和通话期间断开。
+    private func watchReply(after delay: TimeInterval = 5) {
+        watchdog?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.channel != nil, self.check.waitingForReply else { return }
+            if self.check.needsNewSession(at: self.now, idle: self.parser.idle) {
+                self.onEvent?(.failed)
+            } else {
+                self.watchReply(after: 2)
+            }
+        }
+        watchdog = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     private func perform(_ action: CallCheck.Action?) {
         switch action {
-        case .query: write("AT+CLCC")
+        case .query:
+            watchReply()
+            write("AT+CLCC")
         case .identified(let caller): onIdentity?(check.ticket, caller)
         case .blocked: onIdentity?(check.ticket, nil)
         case .decline:
@@ -200,6 +233,9 @@ final class HFPAlertSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
                 guard let self, self.check.ticket == ticket, self.parser.safeToCheck,
                       self.now <= limit, self.channel?.isOpen() == true else { return }
                 #if !HFP_PROBE
+                self.check.sentDecline(ring: self.ringID, now: self.now)
+                self.watchReply()
+                self.onEvent?(.declineSent)
                 self.write("AT+CHUP")
                 #endif
             }
@@ -212,16 +248,19 @@ final class HFPAlertSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
         switch event {
         case .send(let command): write(command.rawValue)
         case .ring:
+            ringID = UUID()
             onEvent?(event)
             if parser.safeToCheck { perform(check.begin(now: now)) }
         case .response(let line):
-            check.completeDecline(line)
+            if check.completeDecline(line, ring: ringID, now: now) { onEvent?(.declineAccepted) }
             perform(check.receive(line, now: now))
+            if !check.waitingForReply { watchdog?.cancel(); watchdog = nil }
         case .unsafe, .end, .failed:
             check.end()
+            if event == .end && check.waitingForReply { watchReply(after: 1) }
             onIdentity?(check.ticket, nil)
             onEvent?(event)
-        case .ready: onEvent?(event)
+        case .ready, .active, .outgoing, .declineSent, .declineAccepted: onEvent?(event)
         }
     }
 

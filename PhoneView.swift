@@ -22,6 +22,7 @@ struct PhoneActions: View {
                 .tint(Color.hsDanger)
                 .help("再次确认会在手机上拒接。已在手机上操作时请勿点击。")
             }
+            #if !HFP_ALERTS
             if state.phase == .incoming {
                 PanelButton(title: "拒接", enabled: !state.pending) {
                     monitor.perform(.decline, revision: state.revision)
@@ -41,6 +42,7 @@ struct PhoneActions: View {
                 .tint(Color.hsDanger)
                 .disabled(state.pending)
             }
+            #endif
         }
         .disabled(monitor.actionCoolingDown)
     }
@@ -73,132 +75,112 @@ struct RingBanner: View {
     }
 }
 
+/// 来电历史和提醒分开控制。这里仅管理本机记录，不能向手机发送电话操作。
 struct PhoneView: View {
     @ObservedObject var monitor: CallMonitor
     let deviceName: String
-    @State private var text = ""
-    @State private var dial: DialRequest?
+    @State private var keyword = ""
     @State private var clear = false
-
-    private struct DialRequest: Identifiable {
-        let id: UUID
-        let number: String
-    }
+    @FocusState private var searching: Bool
 
     var body: some View {
+        let items = monitor.history.filter { $0.matches(keyword) }
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: HS.s3) {
                 HStack {
-                    Image(systemName: "phone.fill").foregroundStyle(Color.hsAccent)
-                    Text(deviceName).font(.hsBodyStrong).lineLimit(1)
+                    Text("来电记录").font(.hsWindowTitle)
                     Spacer()
-                    if monitor.control.phase == .active, let since = monitor.activeSince {
-                        Text(since, style: .timer).monospacedDigit().fixedSize()
-                            .foregroundStyle(Color.hsAccent)
-                    }
-                    Text(monitor.control.phase == .offline ? monitor.connection.rawValue : monitor.control.phase.rawValue).font(.hsCaption).foregroundStyle(Color.hsInk2)
+                    Text(monitor.connection.rawValue).font(.hsCaption)
+                        .foregroundStyle(monitor.connection == .listening ? Color.hsAccent : Color.hsInk3)
                 }
-                switch monitor.control.phase {
-                case .offline:
-                    Text(monitor.detail).font(.hsBody).fixedSize(horizontal: false, vertical: true)
-                    if monitor.connection.canRetry {
-                        PanelButton(title: "重试通话连接", fillWidth: false) { monitor.retryNow() }
-                    }
-                case .idle: dialer
-                case .blocked:
-                    Text("通话状态不明确或有多路通话，请在手机上操作。").font(.hsBody)
-                default:
-                    if monitor.control.phase == .incoming {
-                        Text(monitor.call.label).font(.hsSectionTitle)
-                    }
-                    PhoneActions(monitor: monitor)
+                HStack(spacing: HS.s2) {
+                    Image(systemName: "iphone").foregroundStyle(Color.hsAccent)
+                    Text(deviceName).font(.hsBodyStrong).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Text("保留记录").font(.hsCaption).fixedSize()
+                    HSSwitch(isOn: Binding(get: { monitor.keepHistory }, set: monitor.setKeepHistory))
+                        .accessibilityLabel("保留记录")
                 }
-                Text(monitor.control.message.isEmpty
-                     ? "音频由手机和系统管理，应用不主动切换。"
-                     : monitor.control.message)
+                Text("仅在开启来电提醒和记录后，保存此手机最近 50 条来电的时间、尾号和结果。关闭记录后保留已有条目。")
                     .font(.hsCaption).foregroundStyle(Color.hsInk3)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(20).background(Color.hsSurface)
-            HairLine()
-            HStack {
-                Text("最近通话").font(.hsBodyStrong)
-                Spacer()
-                Button("清空记录") { clear = true }
-                    .buttonStyle(.plain).font(.hsCaption).disabled(monitor.history.isEmpty)
-                    .confirmationDialog("清空此设备在 Mac 上的通话记录？", isPresented: $clear) {
-                        Button("清空", role: .destructive) { monitor.clearHistory() }
-                        Button("取消", role: .cancel) {}
+                    .fixedSize(horizontal: false, vertical: true)
+                if !monitor.historyError.isEmpty {
+                    Text(monitor.historyError).font(.hsCaption).foregroundStyle(Color.hsDanger)
+                }
+                if monitor.connection.canRetry {
+                    HStack {
+                        Text(monitor.detail).font(.hsCaption).fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        PanelButton(title: "重试", fillWidth: false) { monitor.retryNow() }
                     }
+                }
+                HStack(spacing: HS.s2) {
+                    Button { searching = true } label: { Image(systemName: "magnifyingglass") }
+                        .buttonStyle(.plain).accessibilityLabel("搜索来电")
+                        .keyboardShortcut("f", modifiers: .command)
+                    TextField("搜索尾号或结果，如 1234 未接", text: $keyword)
+                        .textFieldStyle(.plain).focused($searching)
+                        .onExitCommand { keyword = ""; searching = false }
+                    if !keyword.isEmpty {
+                        Button { keyword = "" } label: { Image(systemName: "xmark.circle.fill") }
+                            .buttonStyle(.plain).accessibilityLabel("清空搜索")
+                    }
+                }
+                .padding(.horizontal, HS.s3).padding(.vertical, 6)
+                .background(Color.hsCanvas, in: RoundedRectangle(cornerRadius: HS.rControl))
+                .overlay(RoundedRectangle(cornerRadius: HS.rControl)
+                    .strokeBorder(searching ? Color.hsAccent : Color.hsLine))
             }
-            .padding(.horizontal, 20).padding(.vertical, 12)
+            .padding(HS.s4).background(Color.hsChrome)
             HairLine()
-            if monitor.history.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "clock").font(.title)
-                    Text("暂无通话记录").font(.hsBodyStrong)
-                    Text("只记录开启监听后观察到的通话").font(.hsCaption)
+            if items.isEmpty {
+                VStack(spacing: HS.s2) {
+                    Image(systemName: "phone.arrow.down.left").font(.title)
+                    Text(keyword.isEmpty ? "暂无通话记录" : "没有匹配的记录").font(.hsBodyStrong)
+                    if keyword.isEmpty && !monitor.keepHistory {
+                        Text("打开「保留记录」后，从下一通来电开始记录。").font(.hsCaption)
+                    }
                 }.foregroundStyle(Color.hsInk3).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(monitor.history) { item in
-                            HStack(spacing: 10) {
-                                Text(item.direction).font(.hsBodyStrong)
+                        ForEach(items) { item in
+                            HStack(spacing: HS.s2) {
+                                Text(item.direction).font(.hsCaption).foregroundStyle(Color.hsInk3)
                                 Text(item.suffix.isEmpty ? "未知号码" : "尾号 " + item.suffix)
+                                    .font(.hsBodyStrong).monospacedDigit()
                                 Spacer()
-                                Text(item.result).foregroundStyle(Color.hsInk2)
+                                Text(item.result)
+                                    .foregroundStyle(item.outcome == .missed ? Color.hsDanger : Color.hsInk2)
                                 Text(item.started, format: .dateTime.month().day().hour().minute())
                                     .monospacedDigit().foregroundStyle(Color.hsInk3)
                             }
-                            .font(.hsCaption).padding(.horizontal, 20).padding(.vertical, 13)
+                            .font(.hsCaption).padding(.horizontal, HS.s4).padding(.vertical, HS.s3)
                             HairLine()
                         }
                     }
                 }
             }
+            HairLine()
+            HStack {
+                Text("共 \(items.count) 条").foregroundStyle(Color.hsInk3).monospacedDigit()
+                Spacer()
+                Button("清空全部记录…") { clear = true }
+                    .buttonStyle(.plain).disabled(monitor.history.isEmpty)
+                    .confirmationDialog("清空这台手机在 Mac 上的全部通话记录？包括搜索结果以外的记录。",
+                                        isPresented: $clear, titleVisibility: .visible) {
+                        Button("清空全部记录", role: .destructive) { monitor.clearHistory() }
+                        Button("取消", role: .cancel) {}
+                    }
+            }.font(.hsCaption).padding(HS.s4)
         }
         .foregroundStyle(Color.hsInk)
-        .frame(width: 420, height: 460)
+        .frame(minWidth: 440, idealWidth: 480, minHeight: 380, idealHeight: 480)
         .background(Color.hsCanvas)
-        .onChange(of: monitor.control.revision) { _, _ in
-            text = ""
-            dial = nil
-            clear = false
-        }
-        .alert(item: $dial) { request in
-            Alert(title: Text("使用 \(deviceName) 拨号？"),
-                  message: Text(request.number),
-                  primaryButton: .cancel(Text("取消")),
-                  secondaryButton: .default(Text("确认拨出")) {
-                      monitor.perform(.dial(request.number), revision: request.id)
-                  })
-        }
-    }
-
-    private var dialer: some View {
-        let state = monitor.control
-        let number = PhoneAction.number(text)
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                TextField("输入电话号码", text: $text)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 17, design: .monospaced))
-                    .disabled(state.pending)
-                PanelButton(title: "拨号…", kind: .primary,
-                            enabled: number != nil && !state.pending && !monitor.actionCoolingDown, fillWidth: false) {
-                    if let number { dial = DialRequest(id: state.revision, number: number) }
-                }
-            }
-            if !text.isEmpty && number == nil {
-                Text("请输入 3 到 15 位数字，国际号码可用 + 开头。")
-                    .font(.hsCaption).foregroundStyle(Color.hsDanger)
-            }
-        }
     }
 }
 
-final class PhoneWindowController {
+final class PhoneWindowController: NSObject, NSWindowDelegate {
     static let shared = PhoneWindowController()
     private var window: NSWindow?
 
@@ -208,14 +190,20 @@ final class PhoneWindowController {
         } else {
             let view = PhoneView(monitor: monitor, deviceName: deviceName)
             let w = NSWindow(contentViewController: NSHostingController(rootView: view))
-            w.title = "电话"
-            w.styleMask.remove(.resizable)
+            w.title = "来电记录"
+            w.setContentSize(NSSize(width: 480, height: 480))
+            w.minSize = NSSize(width: 440, height: 410)
+            w.delegate = self
             w.isReleasedWhenClosed = false
             w.center()
             window = w
             w.makeKeyAndOrderFront(nil)
         }
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        window = nil
     }
 
     func close() {

@@ -10,7 +10,7 @@ import ServiceManagement
 /// 所以直接改 @Published 即可，不额外加隔离标注。
 final class AppModel: ObservableObject {
     static let shared = AppModel()
-    // V1.4 暂停 HFP。保留旧版开关偏好与通话记录，不在升级时重连。
+    // HFP 仍需实验构建，并且每次启动都由用户主动打开。
     #if HFP_ALERTS
     static let callsAvailable = true
     #else
@@ -41,14 +41,17 @@ final class AppModel: ObservableObject {
         switch callState {
         case .off: return "来电时在 Mac 上提示"
         case .connecting: return "正在连接通话服务…"
-        case .listening: return "已连接 · 手动拒接"
+        case .listening: return "已连接 · 响铃时提醒"
         case .retrying: return "未连接 · 等待重试"
         case .paused: return "未连接 · 已暂停重试"
+        case .sleeping: return "等待 Mac 唤醒"
         }
     }
 
     @Published private(set) var recent: [StoredMessage] = []
     @Published private(set) var totalCount = 0
+    @Published private(set) var inbox = InboxState()
+    @Published var inboxError = false
     @Published private(set) var lastSyncAt: Date?
     @Published private(set) var refreshing = false
     @Published var preview = SMSPreview.saved {
@@ -134,7 +137,9 @@ final class AppModel: ObservableObject {
 
     private(set) var store: Store?
     private var sync: Sync?
+    private var smsDevice: (String) -> MAPDevice? = { IOBluetoothDevice(addressString: $0) }
     private var mns: MnsServer?
+    private var sleeping = false
     private var deviceAddress = ""
     private var channelID: BluetoothRFCOMMChannelID = CHANNEL_DEFAULT
 
@@ -144,6 +149,22 @@ final class AppModel: ObservableObject {
         static let channel = "deviceChannel"
     }
 
+    #if REGRESSION
+    /// 离线界面验收。绕过偏好加载、蓝牙连接、配对扫描和开机项查询。
+    init(sample: Store, device: MAPDevice? = nil, alerts: Bool = false) {
+        smsDevice = { _ in device }
+        calls.changed = { [weak self] state in self?.callState = state }
+        deviceAddress = "00-00-00-00-00-01"
+        deviceName = "示例手机"
+        store = sample
+        calls.useStore(sample)
+        refresh(forceInbox: true)
+        callMonitoring = alerts
+        smsMonitoring = device != nil
+        if smsMonitoring { start() }
+    }
+    #endif
+
     private init() {
         calls.changed = { [weak self] state in self?.callState = state }
         deviceAddress = UserDefaults.standard.string(forKey: Key.address) ?? ""
@@ -151,6 +172,7 @@ final class AppModel: ObservableObject {
             store = Store.open(address: deviceAddress, previous: deviceAddress)
             if store == nil { statusNote = "短信数据库打开失败，请重新选择手机" }
         }
+        calls.useStore(store)
         let saved = UserDefaults.standard.integer(forKey: Key.channel)
         if let id = UInt8(exactly: saved), id > 0 { channelID = id }
         smsMonitoring = UserDefaults.standard.bool(forKey: Key.sms)
@@ -159,7 +181,7 @@ final class AppModel: ObservableObject {
         if !deviceAddress.isEmpty, let d = IOBluetoothDevice(addressString: deviceAddress) {
             deviceName = d.name ?? deviceAddress
         }
-        refresh()
+        refresh(forceInbox: true)
 
         // 选过手机、开关也开着，开机就把链路接上
         if !needsSetup && smsMonitoring { start() }
@@ -232,6 +254,9 @@ final class AppModel: ObservableObject {
         calls.stop()
         PhoneWindowController.shared.close()
         store = next
+        calls.useStore(next)
+        inbox = InboxState()
+        inboxError = false
         lastSyncAt = nil
         deviceAddress = d.address
         deviceName = d.name
@@ -243,7 +268,7 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.set(Int(channelID), forKey: Key.channel)
         picking = false
         statusNote = ""
-        refresh()
+        refresh(forceInbox: true)
         setSmsMonitoring(enableSMS)
     }
 
@@ -264,7 +289,7 @@ final class AppModel: ObservableObject {
             UserDefaults.standard.set(false, forKey: Key.sms)
             return
         }
-        guard let device = IOBluetoothDevice(addressString: deviceAddress) else {
+        guard let device = smsDevice(deviceAddress) else {
             smsLink = .off
             statusNote = "找不到手机，请重新选择"
             smsMonitoring = false
@@ -321,8 +346,22 @@ final class AppModel: ObservableObject {
         sync.pollNow(resume: true)
     }
 
+    func prepareForSleep() {
+        guard !sleeping else { return }
+        sleeping = true
+        CodeClipboard.shared.clearIfOwned()
+        if callMonitoring { calls.prepareForSleep() }
+        if smsMonitoring { stop() }
+    }
+
     func resumeAfterWake() {
-        if smsMonitoring { sync?.pollNow(resume: true) }
+        sleeping = false
+        // 未收到 willSleep 的普通唤醒只提前轮询，避免在健康连接上开第二条通道。
+        if smsMonitoring {
+            if let sync { sync.pollNow(resume: true) }
+            else { start() }
+        }
+        if callMonitoring { calls.resumeAfterWake() }
     }
 
     /// 退出只释放本次会话，不改写用户保存的监听开关。
@@ -347,11 +386,24 @@ final class AppModel: ObservableObject {
 
     // MARK: 读库
 
-    func refresh() {
+    func refresh(forceInbox: Bool = false) {
         let latest = store?.recentMessages(limit: 2) ?? []
         let count = store?.count("message") ?? 0
         if recent != latest { recent = latest }
+        if forceInbox || totalCount != count { refreshInboxState() }
         if totalCount != count { totalCount = count }
+    }
+
+    private func refreshInboxState() {
+        guard let store else { return }
+        guard let state = store.inboxState() else { inboxError = true; return }
+        if inbox != state { inbox = state }
+    }
+
+    func changeInbox(_ action: Store.InboxAction, in source: Store?) {
+        guard let store, store === source else { return }
+        guard store.changeInbox(action) else { inboxError = true; return }
+        refreshInboxState()
     }
 
     // MARK: 蓝牙

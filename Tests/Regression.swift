@@ -7,9 +7,12 @@ struct Regression {
     static func main() async throws {
         testHFPAlerts()
         testCallCheck()
+        testIncomingHistory()
         try baseline()
         try testSMSFeatures()
+        testAppRecovery()
         try await testSearch()
+        try await testInbox()
     }
 
     static func baseline() throws {

@@ -99,15 +99,22 @@ struct MessageFilter: Hashable {
     let since: Date?
     let codesOnly: Bool
 
-    init(keyword: String, since: Date?, codesOnly: Bool) {
+    let sender: String?
+    let unread: Set<Int64>?
+
+    init(keyword: String, since: Date?, codesOnly: Bool, sender: String? = nil, unread: Set<Int64>? = nil) {
+        self.sender = sender
+        self.unread = unread
         terms = keyword.split(whereSeparator: \.isWhitespace).map(String.init)
         self.since = since
         self.codesOnly = codesOnly
     }
 
-    var active: Bool { !terms.isEmpty || since != nil || codesOnly }
+    var active: Bool { !terms.isEmpty || since != nil || codesOnly || sender != nil || unread != nil }
 
     func matches(_ message: StoredMessage) -> Bool {
+        if let sender, sender != message.peerNumber { return false }
+        if let unread, !unread.contains(message.id) { return false }
         if let since, message.sentAt < since { return false }
         if codesOnly && message.verificationCode == nil { return false }
         return terms.allSatisfy { term in
@@ -155,5 +162,21 @@ actor MessageHistory {
             days[days.count - 1].messages.append(message)
         }
         return days
+    }
+}
+
+extension MessageHistory {
+    /// 按短信时间倒序。时间未知、未来时间和刚刚补拉的旧短信不参与快捷复制。
+    static func latestCode(in days: [Day], at now: Date) -> String? {
+        for day in days {
+            for message in day.messages {
+                let age = now.timeIntervalSince(message.sentAt)
+                if age > 300 { return nil }
+                guard age >= 0, parseStamp(message.stamp) != nil,
+                      (0...300).contains(now.timeIntervalSince(message.receivedAt)) else { continue }
+                if let code = message.verificationCode { return code }
+            }
+        }
+        return nil
     }
 }

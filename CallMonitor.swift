@@ -17,6 +17,7 @@ struct IncomingCall {
         }
     }
 
+    mutating func hideNumber() { label = "手机来电" }
     mutating func ignore() { if ringing { ignored = true } }
     mutating func end() { self = IncomingCall() }
 }
@@ -29,6 +30,7 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
         case listening = "通话已连接"
         case retrying = "等待重试"
         case paused = "通话未连接"
+        case sleeping = "等待唤醒"
 
         var canRetry: Bool { self == .retrying || self == .paused }
     }
@@ -66,6 +68,8 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
     @Published private(set) var call = IncomingCall()
     @Published private(set) var control = CallControl()
     @Published private(set) var history: [LocalCall] = []
+    @Published private(set) var keepHistory = false
+    @Published private(set) var historyError = ""
     @Published private(set) var activeSince: Date?
     @Published private(set) var actionCoolingDown = false
     private var current: LocalCall?
@@ -123,13 +127,38 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
     }
 
     func useStore(_ store: Store?) {
+        settling?.cancel()
+        settling = nil
+        current = nil
         self.store = store
+        historyError = ""
         history = store?.recentCalls ?? []
+        keepHistory = store?.state("keep_incoming_v15") == "1"
+    }
+
+    func setKeepHistory(_ enabled: Bool) {
+        if !enabled {
+            // 保存偏好失败时也先在本次会话中停止记录。
+            keepHistory = false
+            settling?.cancel()
+            settling = nil
+            current = nil
+        }
+        guard store?.setState("keep_incoming_v15", enabled ? "1" : "0") == true else {
+            historyError = "记录偏好保存失败，请在退出前重试。"
+            return
+        }
+        keepHistory = enabled
+        historyError = ""
     }
 
     func clearHistory() {
-        store?.recentCalls = []
-        history = store?.recentCalls ?? []
+        guard store?.saveCalls([]) == true else {
+            historyError = "清空失败，请稍后重试。"
+            return
+        }
+        history = []
+        historyError = ""
     }
 
     #if REGRESSION
@@ -161,6 +190,23 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
         connect()
     }
 
+    /// 睡眠只释放本应用的通道。手动关闭和因在线握手反复失败而暂停的监听不自动恢复。
+    func prepareForSleep() {
+        guard connection == .listening || connection == .connecting || connection == .retrying else { return }
+        connection = .sleeping
+        releaseSession()
+        detail = "Mac 唤醒后重新连接。"
+    }
+
+    func resumeAfterWake() {
+        if connection == .sleeping {
+            retry = RetryPlan()
+            connect()
+        } else if connection == .retrying {
+            retryNow()
+        }
+    }
+
     private func releaseSession() {
         timer?.cancel()
         timer = nil
@@ -181,42 +227,28 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
         hf = nil
     }
 
+    #if REGRESSION
+    var simulatedConnect: (() -> Void)?
+    #endif
+
     private func connect() {
+        #if REGRESSION
+        if let simulatedConnect { simulatedConnect(); return }
+        #endif
         guard let target else { return }
         #if HFP_ALERTS
-        // 这条路径只接收来电事件，不生成 PhoneLink，也不提供手动电话操作。
+        // 实验路径不生成 PhoneLink，只有浮窗中二次确认的拒接能发送操作。
+        detail = "正在连接手机的通话服务…"
         connection = .connecting
         let session = HFPAlertSession()
         alerts = session
         session.onIdentity = { [weak self, weak session] ticket, identity in
             guard let self, let session, self.alerts === session else { return }
-            self.clearIdentity()
-            guard let identity, self.call.visible else { return }
-            self.call.ring(identity.number)
-            #if !HFP_PROBE
-            self.callerTicket = ticket
-            #endif
-            if self.useContacts {
-                CallerContacts.lookup(identity.number) { [weak self] name in
-                    guard let self, self.useContacts, self.callerTicket == ticket else { return }
-                    self.callerName = name
-                }
-            }
+            self.identify(ticket, identity)
         }
         session.onEvent = { [weak self, weak session] event in
             guard let self, let session, self.alerts === session else { return }
-            switch event {
-            case .ready:
-                self.timer?.cancel()
-                self.timer = nil
-                self.retry = RetryPlan()
-                self.connection = .listening
-            case .ring:
-                if self.connection == .listening { self.showRing(nil) }
-            case .end: self.endRing()
-            case .failed: self.reconnect("来电提醒连接已中断。")
-            case .send, .response, .unsafe: break
-            }
+            self.handleAlert(event)
         }
         guard session.open(target) else {
             reconnect("无法打开手机通话服务。")
@@ -257,6 +289,81 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
         #endif
     }
 
+    #if HFP_ALERTS
+    private func identify(_ ticket: UUID, _ identity: IncomingIdentity?) {
+        clearIdentity()
+        guard let identity, call.visible else {
+            if call.ringing { call.hideNumber() }
+            return
+        }
+        current?.mask(identity.number)
+        call.ring(identity.number)
+        #if !HFP_PROBE
+        callerTicket = ticket
+        #endif
+        if useContacts {
+            let permission = permissionID
+            CallerContacts.lookup(identity.number) { [weak self] name in
+                guard let self, self.useContacts, self.permissionID == permission,
+                      self.callerTicket == ticket else { return }
+                self.callerName = name
+            }
+        }
+    }
+
+    /// 只记录本次连接实际观察到的入站响铃，不据此开放旧版的接听、拨号或挂断。
+    private func handleAlert(_ event: HFPIndicators.Event) {
+        switch event {
+        case .ready:
+            timer?.cancel()
+            timer = nil
+            retry = RetryPlan()
+            detail = "已连接，来电时在 Mac 上提醒。"
+            connection = .listening
+        case .ring:
+            guard connection == .listening, !call.ringing else { return }
+            finishRecord(interrupted: false)
+            if keepHistory {
+                current = LocalCall(phase: .incoming)
+                current?.outcome = .missed
+            }
+            control.invalidate()
+            showRing(nil)
+        case .end:
+            endRing()
+            // 有些手机先报告停止响铃，再报告通话激活。立即撤掉操作，短暂等待结果。
+            guard let id = current?.id, settling == nil else { return }
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.current?.id == id else { return }
+                self.finishRecord(interrupted: false)
+            }
+            settling = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+        case .active:
+            if current?.outcome != .ambiguous { current?.outcome = .answered }
+            finishRecord(interrupted: false)
+        case .outgoing:
+            finishRecord(interrupted: false)
+        case .declineSent:
+            current?.outcome = .unconfirmed
+        case .declineAccepted:
+            if current?.outcome == .unconfirmed { current?.outcome = .declined }
+        case .unsafe:
+            clearIdentity()
+            call.hideNumber()
+            current?.outcome = .ambiguous
+        case .failed:
+            reconnect("来电提醒连接已中断。")
+        case .send, .response: break
+        }
+    }
+
+    #if REGRESSION
+    func simulateAlert(_ event: HFPIndicators.Event) { handleAlert(event) }
+    func simulateIdentity(_ caller: IncomingIdentity) { identify(UUID(), caller) }
+    #endif
+    #endif
+
     private func connected(_ session: IOBluetoothHandsFreeDevice) {
         timer?.cancel()
         timer = nil
@@ -279,7 +386,10 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
         }
         detail = (online ? reason : "手机蓝牙未连接。") + "\(delay) 秒后自动重试。"
         connection = .retrying
-        let task = DispatchWorkItem { [weak self] in self?.connect() }
+        let task = DispatchWorkItem { [weak self] in
+            guard let self, self.connection == .retrying else { return }
+            self.connect()
+        }
         timer = task
         DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay), execute: task)
     }
@@ -400,12 +510,19 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
     }
 
     private func finishRecord(interrupted: Bool) {
+        settling?.cancel()
+        settling = nil
         activeSince = nil
         guard var record = current else { return }
         current = nil
-        if interrupted { record.result = "监听中断" }
-        history = Array(([record] + history).prefix(50))
-        store?.recentCalls = history
+        if interrupted { record.outcome = .interrupted }
+        let updated = Array(([record] + history).prefix(50))
+        guard store?.saveCalls(updated) == true else {
+            historyError = "来电记录保存失败。"
+            return
+        }
+        history = updated
+        historyError = ""
     }
 
     /// 唯一的通话控制出口。绝不在连接、重连、响铃或超时时自动执行。

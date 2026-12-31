@@ -139,3 +139,108 @@ func testSearch() async throws {
     try await check("", [], store: other)
     print("通过：多词搜索、字面符号、跨字段、时间排序、验证码筛选、刷新与设备隔离")
 }
+
+func testInbox() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let path = root.appendingPathComponent("inbox.db").path
+    let sender = "100'00"
+    let old = Sms(handle: "old", body: "old", peerNumber: sender)
+    do {
+        let legacy = Store(path: path)!
+        precondition(legacy.saveMessage(old))
+        precondition(legacy.exec("DROP TABLE local_unread; DROP TABLE pinned_sender"))
+    }
+    let db = Store(path: path)!
+    let other = Store(path: ":memory:")!
+    precondition(db.inboxState() == InboxState() && db.count("message") == 1)
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.dateFormat = "yyyyMMdd'T'HHmmss"
+    let now = Date()
+    func sample(_ id: String, _ offset: TimeInterval, _ number: String) -> Sms {
+        Sms(handle: id, body: "验证码 " + id, datetime: formatter.string(from: now.addingTimeInterval(offset)),
+            peerNumber: number, peerName: "同名")
+    }
+    let early = sample("1234", -305, sender)
+    let fresh = sample("2345", -120, sender)
+    let newer = sample("3456", -20, "10000")
+    let future = sample("4567", 120, "10000")
+    let unknown = Sms(handle: "unknown", body: "验证码 0123")
+    precondition(db.insertFresh([early, fresh, fresh])?.count == 2)
+    let pending = db.inboxState()!.unread
+    precondition(pending.count == 2)
+    precondition(db.changeInbox(.pin(sender, true)))
+    precondition(db.changeInbox(.pin(sender, true)))
+    precondition(!db.changeInbox(.pin("  ", true)))
+    precondition(db.inboxState()?.pins == [.init(number: sender, name: "同名")])
+    precondition(db.insertFresh([newer, future, unknown])?.count == 3)
+    precondition(db.changeInbox(.readThrough(pending.max()!)))
+    let ids = db.inboxState()!.unread
+    precondition(ids.count == 3 && ids.isDisjoint(with: pending))
+    precondition(db.changeInbox(.unread(pending.max()!, true)))
+    precondition(db.changeInbox(.unread(ids.min()!, false)))
+    precondition(db.insertFresh([fresh, newer])?.isEmpty == true)
+    let restored = Store(path: path)!.inboxState()!
+    precondition(restored == db.inboxState() && restored.unread.count == 3)
+    precondition(restored.pinned(sender) && other.inboxState() == InboxState())
+    print("通过：升级保留、置顶去重、单条读写、批量操作不覆盖后到短信、重启与设备隔离")
+
+    let history = MessageHistory()
+    let source = MessageHistory.Source(path: path, count: db.count("message"))
+    let all = try await history.search(source, filter: .init(keyword: "", since: nil, codesOnly: false))
+    let filtered = try await history.search(source, filter: .init(keyword: "同名", since: nil, codesOnly: true,
+                                                                  sender: sender, unread: restored.unread))
+    precondition(filtered.flatMap(\.messages).map(\.handle) == [fresh.handle])
+    precondition(MessageHistory.latestCode(in: all, at: now) == "3456")
+    precondition(MessageHistory.latestCode(in: filtered, at: now) == "2345")
+    precondition(MessageHistory.latestCode(in: filtered, at: now.addingTimeInterval(181)) == nil)
+    precondition(db.changeInbox(.pin(sender, false)))
+    precondition(db.inboxState()?.pins.isEmpty == true)
+    precondition(db.exec("CREATE TRIGGER deny_unread BEFORE INSERT ON local_unread BEGIN SELECT RAISE(ABORT,'test'); END;"))
+    precondition(db.insertFresh([Sms(handle: "retry")]) == nil && !db.isSeen("retry"))
+    precondition(db.count("message") == source.count && db.inboxState()?.unread == restored.unread)
+    print("通过：置顶与未读组合筛选、同名隔离、快捷复制时限、未知时间及未读写入失败回滚")
+}
+
+func testAppRecovery() {
+    let wasEnabled = mnsEnabled
+    mnsEnabled = false
+    defer { mnsEnabled = wasEnabled }
+    let db = Store(path: ":memory:")!, stale = Store(path: ":memory:")!
+    let fake = OfflineDevice()
+    let model = AppModel(sample: db, device: fake, alerts: true)
+    let monitor = model.calls
+    monitor.setKeepHistory(true)
+    monitor.simulateAlert(.ready)
+    monitor.simulateAlert(.ring)
+    let sms = Sms(handle: "test", body: "测试", peerNumber: "12345")
+    precondition(db.insertFresh([sms])?.count == 1)
+    model.refresh()
+    precondition(model.inbox.unread.count == 1 && model.totalCount == 1)
+    model.changeInbox(.readThrough(1), in: stale)
+    precondition(model.inbox.unread.count == 1)
+    model.changeInbox(.pin(sms.peerNumber, true), in: db)
+    precondition(model.inbox.pinned(sms.peerNumber) && monitor.call.visible)
+    var reconnects = 0
+    monitor.simulatedConnect = { [weak monitor] in
+        reconnects += 1
+        monitor?.simulateAlert(.ready)
+    }
+    model.prepareForSleep()
+    model.prepareForSleep()
+    precondition(model.smsMonitoring && model.callMonitoring && model.smsLink == .off)
+    precondition(model.callState == .sleeping && !monitor.call.visible)
+    model.resumeAfterWake()
+    model.resumeAfterWake()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+    precondition(reconnects == 1 && fake.attempts == 1 && model.callState == .listening)
+    precondition(model.stateLabel == "仅通话" && monitor.history.first?.result == "监听中断")
+    model.shutdown()
+    precondition(db.insertFresh([sms])?.isEmpty == true && db.inboxState() == model.inbox)
+    print("通过：模拟短信与来电共存、拦截旧窗口写入、休眠保留开关、唤醒仅建一条连接")
+    precondition(db.resetDeviceData() && db.inboxState() == InboxState() && db.recentCalls.isEmpty)
+    precondition(db.insertFresh([sms])?.count == 1 && db.inboxState()?.unread.count == 1)
+    print("通过：临时数据库重置后置顶、未读和通话记录同时清理，行号复用不影响新短信")
+}
