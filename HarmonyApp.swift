@@ -47,6 +47,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         _ = AppModel.shared
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
+        for event in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(
+                self, selector: #selector(clearCode), name: event, object: nil)
+        }
+    }
+
+    @objc private func clearCode() {
+        CodeClipboard.shared.clearIfOwned()
     }
 
     @objc private func wake() {

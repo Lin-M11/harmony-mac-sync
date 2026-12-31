@@ -10,6 +10,8 @@ import ServiceManagement
 /// 所以直接改 @Published 即可，不额外加隔离标注。
 final class AppModel: ObservableObject {
     static let shared = AppModel()
+    // V1.4 暂停 HFP。保留旧版开关偏好与通话记录，不在升级时重连。
+    static let callsAvailable = false
 
     enum LinkState { case off, connecting, connected }
 
@@ -44,6 +46,25 @@ final class AppModel: ObservableObject {
     @Published private(set) var recent: [StoredMessage] = []
     @Published private(set) var totalCount = 0
     @Published private(set) var lastSyncAt: Date?
+    @Published private(set) var refreshing = false
+    @Published var preview = SMSPreview.saved {
+        didSet {
+            UserDefaults.standard.set(preview.rawValue, forKey: SMSPreview.key)
+            sync?.preview = preview
+        }
+    }
+
+    var smsHint: String {
+        if refreshing { return "正在刷新收件箱…" }
+        switch smsLink {
+        case .off: return "收到新短信时同步到 Mac"
+        case .connecting: return "正在连接手机…"
+        case .connected:
+            guard let lastSyncAt else { return "正在读取收件箱…" }
+            let today = Calendar.current.isDateInToday(lastSyncAt)
+            return "上次同步 " + lastSyncAt.formatted(date: today ? .omitted : .numeric, time: today ? .standard : .omitted)
+        }
+    }
     @Published private(set) var pairedDevices: [PairedDevice] = []
     @Published private(set) var deviceName = ""
     @Published private(set) var smsMonitoring = false
@@ -127,10 +148,10 @@ final class AppModel: ObservableObject {
             store = Store.open(address: deviceAddress, previous: deviceAddress)
             if store == nil { statusNote = "短信数据库打开失败，请重新选择手机" }
         }
-        calls.useStore(store)
+        if Self.callsAvailable { calls.useStore(store) }
         let saved = UserDefaults.standard.integer(forKey: Key.channel)
         if let id = UInt8(exactly: saved), id > 0 { channelID = id }
-        callMonitoring = UserDefaults.standard.bool(forKey: Key.call)
+        callMonitoring = Self.callsAvailable && UserDefaults.standard.bool(forKey: Key.call)
         smsMonitoring = UserDefaults.standard.bool(forKey: Key.sms)
         refreshLaunchAtLogin()
 
@@ -162,6 +183,7 @@ final class AppModel: ObservableObject {
     }
 
     func setCallMonitoring(_ on: Bool) {
+        guard Self.callsAvailable else { return }
         callMonitoring = on
         UserDefaults.standard.set(on, forKey: Key.call)
         if on { startCalls() } else { calls.stop() }
@@ -204,11 +226,12 @@ final class AppModel: ObservableObject {
             return
         }
         let enableSMS = needsSetup || smsMonitoring || !callMonitoring
+        CodeClipboard.shared.clearIfOwned()
         stop()
         calls.stop()
         PhoneWindowController.shared.close()
         store = next
-        calls.useStore(next)
+        if Self.callsAvailable { calls.useStore(next) }
         lastSyncAt = nil
         deviceAddress = d.address
         deviceName = d.name
@@ -244,32 +267,41 @@ final class AppModel: ObservableObject {
         }
         guard let device = IOBluetoothDevice(addressString: deviceAddress) else {
             smsLink = .off
-            statusNote = "找不到设备 \(deviceAddress)"
+            statusNote = "找不到手机，请重新选择"
             smsMonitoring = false
             UserDefaults.standard.set(false, forKey: Key.sms)
             return
         }
 
         smsLink = .connecting
+        lastSyncAt = nil
         statusNote = ""
 
         let s = Sync(store: store, device: device, channelID: channelID, once: false)
-        s.onLinkChange = { [weak self] up in
-            self?.onMain {
-                guard let self else { return }
+        s.preview = preview
+        s.onLinkChange = { [weak self, weak s] up in
+            self?.onMain { [weak self, weak s] in
+                guard let self, let s, self.sync === s else { return }
                 self.smsLink = up ? .connected : .connecting
-                self.statusNote = up ? "" : "链路断开，正在重连…"
+                if !up { self.refreshing = false }
+                self.statusNote = up ? "" : "短信已断开，正在重连…"
+            }
+        }
+        s.onPoll = { [weak self, weak s] result in
+            self?.onMain { [weak self, weak s] in
+                guard let self, let s, self.sync === s else { return }
+                self.refreshing = false
+                switch result {
+                case .success:
+                    self.lastSyncAt = Date()
+                    self.statusNote = ""
+                case .incomplete: self.statusNote = "手机分页受限，历史可能不全"
+                case .invalidListing: self.statusNote = "列表读取失败，稍后重试"
+                case .writeFailed: self.statusNote = "保存失败，稍后重试"
+                }
                 self.refresh()
             }
         }
-        s.onNewMessages = { [weak self] _ in self?.onMain { self?.refresh() } }
-        s.onPoll = { [weak self] in
-            self?.onMain {
-                self?.lastSyncAt = Date()
-                self?.refresh()
-            }
-        }
-        s.onCoverageWarning = { [weak self] in self?.statusNote = "手机分页受限，历史可能不全" }
         sync = s
         s.start()
 
@@ -284,12 +316,19 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func refreshInbox() {
+        guard smsMonitoring, let sync, !refreshing else { return }
+        refreshing = true
+        sync.pollNow(resume: true)
+    }
+
     func resumeAfterWake() {
-        if smsMonitoring { sync?.pollNow() }
+        if smsMonitoring { sync?.pollNow(resume: true) }
     }
 
     /// 退出只释放本次会话，不改写用户保存的监听开关。
     func shutdown() {
+        CodeClipboard.shared.clearIfOwned()
         calls.stop()
         stop()
     }
@@ -297,8 +336,7 @@ final class AppModel: ObservableObject {
     private func stop() {
         sync?.onLinkChange = nil
         sync?.onPoll = nil
-        sync?.onNewMessages = nil
-        sync?.onCoverageWarning = nil
+        refreshing = false
         sync?.stop()
         sync = nil
         mns?.stop()
@@ -311,8 +349,10 @@ final class AppModel: ObservableObject {
     // MARK: 读库
 
     func refresh() {
-        recent = store?.recentMessages(limit: 2) ?? []
-        totalCount = store?.count("message") ?? 0
+        let latest = store?.recentMessages(limit: 2) ?? []
+        let count = store?.count("message") ?? 0
+        if recent != latest { recent = latest }
+        if totalCount != count { totalCount = count }
     }
 
     // MARK: 蓝牙

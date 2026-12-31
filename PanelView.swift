@@ -61,23 +61,49 @@ struct PanelView: View {
 
     private var monitorSection: some View {
         VStack(spacing: 0) {
-            SettingRow(title: "短信监听", hint: model.smsLink == .connecting ? "正在连接手机…" : "收到新短信时同步到 Mac") {
+            SettingRow(title: "短信监听", hint: model.smsHint) {
+                if model.smsMonitoring {
+                    Button { model.refreshInbox() } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color.hsAccent)
+                    .disabled(model.refreshing)
+                    .help("立即同步短信")
+                    .accessibilityLabel("立即同步短信")
+                }
                 HSSwitch(isOn: Binding(get: { model.smsMonitoring },
                                        set: { model.setSmsMonitoring($0) }))
+                    .accessibilityLabel("短信监听")
             }
-            SettingRow(title: "通话监听", hint: model.callHint) {
-                HSSwitch(isOn: Binding(get: { model.callMonitoring },
-                                       set: { model.setCallMonitoring($0) }))
+            SettingRow(title: "短信预览", hint: "通知和菜单栏") {
+                Picker("短信预览", selection: $model.preview) {
+                    ForEach(SMSPreview.allCases, id: \.self) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+                .help("只影响新通知和菜单栏，消息记录仍显示原文")
             }
-            SettingRow(title: "电话", hint: "拨号、接听与最近通话") {
-                PanelButton(title: "打开…", kind: .plain, fillWidth: false) {
-                    dismissMenuBarPanel()
-                    model.showPhone()
+            if AppModel.callsAvailable {
+                SettingRow(title: "通话监听", hint: model.callHint) {
+                    HSSwitch(isOn: Binding(get: { model.callMonitoring },
+                                           set: { model.setCallMonitoring($0) }))
+                }
+                SettingRow(title: "电话", hint: "拨号、接听与最近通话") {
+                    PanelButton(title: "打开…", kind: .plain, fillWidth: false) {
+                        dismissMenuBarPanel()
+                        model.showPhone()
+                    }
                 }
             }
             SettingRow(title: "开机自启", hint: "登录后在菜单栏待命") {
                 HSSwitch(isOn: Binding(get: { model.launchAtLogin },
                                        set: { model.setLaunchAtLogin($0) }))
+                    .accessibilityLabel("开机自启")
             }
             SettingRow(title: "手机", hint: model.deviceName.isEmpty ? "尚未选择" : model.deviceName) {
                 PanelButton(title: "更换…", kind: .plain, fillWidth: false) {
@@ -113,6 +139,12 @@ struct PanelView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, HS.s4)
                     .padding(.bottom, HS.s3)
+            } else if model.preview == .hidden {
+                Label("预览已隐藏，打开消息记录查看", systemImage: "eye.slash")
+                    .font(.hsCaption)
+                    .foregroundStyle(Color.hsInk2)
+                    .padding(.horizontal, HS.s4)
+                    .padding(.bottom, HS.s3)
             } else {
                 ForEach(model.recent) { m in
                     recentRow(m)
@@ -122,20 +154,26 @@ struct PanelView: View {
     }
 
     private func recentRow(_ m: StoredMessage) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
+        let content = model.preview.content(sender: m.displayName, body: m.body)
+        return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: HS.s2) {
-                Text(m.displayName)
+                Text(content.title)
                     .font(.hsCaption)
                     .foregroundStyle(Color.hsInk)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer(minLength: HS.s2)
+                if let code = m.verificationCode {
+                    CopyChip(code: code, compact: true)
+                        .id(m.handle)
+                }
                 Text(PanelView.clock(m.sentAt))
+                    .fixedSize()
                     .font(.hsCaption)
                     .monospacedDigit()
                     .foregroundStyle(Color.hsInk3)
             }
-            Text(m.body.replacingOccurrences(of: "\n", with: " "))
+            Text(content.body.replacingOccurrences(of: "\n", with: " "))
                 .font(.hsCaption)
                 .foregroundStyle(Color.hsInk2)
                 .lineLimit(1)
@@ -183,10 +221,10 @@ struct PanelView: View {
         }
     }
 
-    /// 面板里只报时刻：日期由「最近收到」的上下文兜住
+    /// 较早的消息显示日期，避免把过期验证码当成刚收到的。
     static func clock(_ d: Date) -> String {
         let f = DateFormatter()
-        f.dateFormat = "HH:mm"
+        f.dateFormat = Calendar.current.isDateInToday(d) ? "HH:mm" : "M月d日"
         return f.string(from: d)
     }
 }

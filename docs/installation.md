@@ -4,7 +4,9 @@
 
 ## 下载前
 
-本次 DMG 与 ZIP 均为 **Apple 芯片、macOS 15.0 或更高版本**。构建脚本中的 Info.plist 声明为 13.0，发布包实际可执行文件的最低版本是 15.0，请以实际二进制为准。没有提供 Intel 安装包。手机须支持蓝牙 MAP 才能同步短信，实验性来电提醒还需要 HFP。
+以下下载步骤针对 v1.2.1 预发布版。当前源码请先看 [V1.4 升级与短信设置](V1.4.md)，本地 V1.4.0 包和可执行文件的最低版本均为 macOS 15.0。
+
+v1.2.1 的 DMG 与 ZIP 均为 **Apple 芯片、macOS 15.0 或更高版本**。构建脚本中的 Info.plist 声明为 13.0，发布包实际可执行文件的最低版本是 15.0，请以实际二进制为准。没有提供 Intel 安装包。手机须支持蓝牙 MAP 才能同步短信，实验性来电提醒还需要 HFP。
 
 The arm64 binary requires macOS 15 or later. Download either archive and the checksums from the same release. The app is ad hoc signed, without Apple notarization. If blocked, verify the download or build from trusted source. Do not disable system protections.
 
@@ -39,7 +41,7 @@ codesign --verify --strict HarmonySync.app
 
 ## 数据、升级与回退
 
-升级前退出应用与命令行同步进程，备份整个 `~/Library/Application Support/HarmonySync/` 文件夹。替换应用后打开一次，检查所选手机和两个监听开关。旧版保存的通话开关现在会建立真实 HFP 连接。
+升级前退出应用与命令行同步进程，备份整个 `~/Library/Application Support/HarmonySync/` 文件夹。替换应用后打开一次，检查所选手机和短信监听。V1.4 暂停通话监听，回退到支持通话的版本时，旧版保存的通话开关可能触发 HFP 连接。
 
 | 位置 | 内容 |
 | --- | --- |

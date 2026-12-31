@@ -3,11 +3,15 @@ import AppKit
 
 /// 消息记录窗口的开合。
 ///
-/// 菜单栏应用登录时不弹窗：窗口按需创建，之后复用同一个。
-final class MessageWindowController {
+/// 关闭时释放查询和结果，避免后台刷新不可见窗口。
+final class MessageWindowController: NSObject, NSWindowDelegate {
     static let shared = MessageWindowController()
 
     private var window: NSWindow?
+
+    func windowWillClose(_ notification: Notification) {
+        window = nil
+    }
 
     func show() {
         if let w = window {
@@ -22,6 +26,7 @@ final class MessageWindowController {
         w.setContentSize(NSSize(width: 560, height: 520))
         w.minSize = NSSize(width: 420, height: 360)
         w.isReleasedWhenClosed = false
+        w.delegate = self
         w.setFrameAutosaveName("HSMessageWindow")
         w.center()
         window = w
@@ -41,9 +46,36 @@ func dismissMenuBarPanel() {
 struct MessageWindowView: View {
     @EnvironmentObject private var model: AppModel
 
+    var body: some View {
+        // 同库行号在不同设备间可能重复。切换手机时销毁旧搜索、滚动位置和复制反馈。
+        MessageList().id(model.chosenAddress)
+    }
+}
+
+private struct MessageList: View {
+    @EnvironmentObject private var model: AppModel
     @State private var keyword = ""
     @State private var span: Span = .all
-    @State private var items: [StoredMessage] = []
+    @State private var codesOnly = false
+    @State private var history = MessageHistory()
+    @State private var days: [MessageHistory.Day] = []
+    @State private var displayedFilter: MessageFilter?
+    @State private var failed = false
+    @State private var loading = true
+    @State private var revision = 0
+    @FocusState private var searchFocused: Bool
+
+    private struct Request: Equatable {
+        let source: MessageHistory.Source?
+        let filter: MessageFilter
+        let revision: Int
+    }
+
+    private var request: Request {
+        let source = model.store.map { MessageHistory.Source(path: $0.path, count: model.totalCount) }
+        let filter = MessageFilter(keyword: keyword, since: span.since, codesOnly: codesOnly)
+        return Request(source: source, filter: filter, revision: revision)
+    }
 
     /// 时间范围筛选
     enum Span: String, CaseIterable, Identifiable {
@@ -65,19 +97,30 @@ struct MessageWindowView: View {
     }
 
     var body: some View {
+        let query = request
         VStack(spacing: 0) {
             header
             HairLine()
-            if items.isEmpty {
+            if loading && days.isEmpty {
+                ProgressView("正在读取消息…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if failed {
+                VStack(spacing: HS.s3) {
+                    Text("无法读取消息记录").font(.hsSectionTitle)
+                    PanelButton(title: "重新读取", fillWidth: false) { revision += 1 }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if days.isEmpty {
                 emptyState
             } else {
-                list
+                list.id(displayedFilter)
             }
         }
         .frame(minWidth: 420, idealWidth: 560, maxWidth: 720,
                minHeight: 360, idealHeight: 520)
         .background(Color.hsCanvas)
-        .task(id: reloadKey) { reload() }
+        .task(id: query) { await reload(query) }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            revision += 1
+        }
     }
 
     // MARK: 头部
@@ -89,7 +132,11 @@ struct MessageWindowView: View {
                     .font(.hsWindowTitle)
                     .foregroundStyle(Color.hsInk)
                 Spacer(minLength: HS.s2)
-                Text("共 \(items.count) 条")
+                Toggle("只看验证码", isOn: $codesOnly)
+                    .toggleStyle(.checkbox)
+                    .font(.hsCaption)
+                    .tint(Color.hsAccent)
+                Text("共 \(days.reduce(0) { $0 + $1.messages.count }) 条")
                     .font(.hsCaption)
                     .monospacedDigit()
                     .foregroundStyle(Color.hsInk3)
@@ -112,10 +159,18 @@ struct MessageWindowView: View {
 
     private var searchField: some View {
         HStack(spacing: HS.s2) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 11))
-                .foregroundStyle(Color.hsInk3)
-            TextField("搜索发件人或内容", text: $keyword)
+            Button { searchFocused = true } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.hsInk3)
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut("f", modifiers: .command)
+            .accessibilityLabel("搜索短信")
+            TextField("搜索发件人、号码或正文", text: $keyword)
+                .focused($searchFocused)
+                .help("用空格分隔多个关键词，按 ⌘F 搜索")
+                .onExitCommand { keyword = ""; searchFocused = false }
                 .textFieldStyle(.plain)
                 .font(.hsBody)
                 .foregroundStyle(Color.hsInk)
@@ -128,6 +183,7 @@ struct MessageWindowView: View {
                         .foregroundStyle(Color.hsInk3)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("清空搜索")
             }
         }
         .padding(.horizontal, HS.s3)
@@ -135,9 +191,9 @@ struct MessageWindowView: View {
         .background(RoundedRectangle(cornerRadius: HS.rControl).fill(Color.hsCanvas))
         .overlay(
             RoundedRectangle(cornerRadius: HS.rControl)
-                .strokeBorder(Color.hsLine, lineWidth: 1)
+                .strokeBorder(searchFocused ? Color.hsAccent : Color.hsLine, lineWidth: 1)
         )
-        .frame(maxWidth: 280)
+        .frame(maxWidth: .infinity)
     }
 
     private func spanChip(_ s: Span) -> some View {
@@ -161,6 +217,7 @@ struct MessageWindowView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? [.isSelected] : [])
     }
 
     // MARK: 列表
@@ -168,14 +225,14 @@ struct MessageWindowView: View {
     private var list: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-                ForEach(groups, id: \.day) { g in
+                ForEach(days) { g in
                     Section {
-                        ForEach(g.items) { m in
-                            MessageRow(message: m)
+                        ForEach(g.messages) { m in
+                            MessageRow(message: m, terms: displayedFilter?.terms ?? [])
                             HairLine()
                         }
                     } header: {
-                        dayHeader(g.day)
+                        dayHeader(g.id)
                     }
                 }
             }
@@ -184,7 +241,7 @@ struct MessageWindowView: View {
 
     private func dayHeader(_ day: Date) -> some View {
         HStack(spacing: HS.s2) {
-            Text(MessageWindowView.dayLabel(day))
+            Text(MessageList.dayLabel(day))
                 .font(.hsSectionTitle)
                 .foregroundStyle(Color.hsInk)
             Spacer(minLength: HS.s2)
@@ -199,16 +256,23 @@ struct MessageWindowView: View {
     private var emptyState: some View {
         VStack(spacing: HS.s3) {
             LinkMark(linked: false, color: .hsLineStrong, width: 96)
-            Text(keyword.isEmpty ? "还没有短信" : "没有匹配的短信")
+            Text(request.filter.active ? "没有匹配的短信" : "还没有短信")
                 .font(.hsSectionTitle)
                 .foregroundStyle(Color.hsInk)
-            Text(keyword.isEmpty
-                 ? "在菜单栏面板里打开「短信监听」，手机收到短信就会同步到这里。"
-                 : "换个关键字，或者把时间范围放宽一些。")
+            Text(request.filter.active
+                 ? "试试减少关键词或放宽筛选条件。"
+                 : "在菜单栏开启「短信监听」后，新收到的短信会显示在这里。")
                 .font(.hsBody)
                 .foregroundStyle(Color.hsInk3)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 300)
+            if request.filter.active {
+                PanelButton(title: "显示全部短信", fillWidth: false) {
+                    keyword = ""
+                    codesOnly = false
+                    span = .all
+                }
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(HS.s6)
@@ -216,27 +280,29 @@ struct MessageWindowView: View {
 
     // MARK: 数据
 
-    /// 关键字、范围、库里总数，任一项变了就重新查
-    private var reloadKey: String {
-        "\(keyword)\u{1}\(span.rawValue)\u{1}\(model.totalCount)\u{1}\(model.chosenAddress)"
-    }
-
-    private func reload() {
-        items = model.store?.searchMessages(keyword: keyword, since: span.since) ?? []
-    }
-
-    private var groups: [(day: Date, items: [StoredMessage])] {
-        let cal = Calendar.current
-        var out: [(day: Date, items: [StoredMessage])] = []
-        for m in items {
-            let d = cal.startOfDay(for: m.sentAt)
-            if let last = out.last, last.day == d {
-                out[out.count - 1].items.append(m)
+    @MainActor
+    private func reload(_ query: Request) async {
+        loading = true
+        failed = false
+        do {
+            if !query.filter.terms.isEmpty { try await Task.sleep(for: .milliseconds(160)) }
+            let result: [MessageHistory.Day]
+            if let source = query.source {
+                result = try await history.search(source, filter: query.filter)
+            } else if model.needsSetup {
+                result = []
             } else {
-                out.append((d, [m]))
+                throw CocoaError(.fileReadUnknown)
             }
+            try Task.checkCancellation()
+            displayedFilter = query.filter
+            days = result
+        } catch {
+            guard !Task.isCancelled else { return }
+            days = []
+            failed = true
         }
-        return out
+        loading = false
     }
 
     static func dayLabel(_ d: Date) -> String {
@@ -255,19 +321,35 @@ struct MessageWindowView: View {
 /// 列表行：左边发件人固定 108px，中间正文，右边时间。
 struct MessageRow: View {
     let message: StoredMessage
+    let terms: [String]
+
+    private func highlighted(_ text: String) -> Text {
+        guard !terms.isEmpty else { return Text(text) }
+        var result = AttributedString(text)
+        for term in terms {
+            var start = result.startIndex
+            while let match = result[start...].range(of: term, options: [.caseInsensitive, .widthInsensitive]) {
+                guard match.upperBound > start else { break }
+                result[match].backgroundColor = Color.hsAccentSoft
+                result[match].foregroundColor = Color.hsAccent
+                start = match.upperBound
+            }
+        }
+        return Text(result)
+    }
 
     @State private var hovered = false
 
     var body: some View {
         HStack(alignment: .top, spacing: HS.s3) {
             VStack(alignment: .leading, spacing: 1) {
-                Text(message.displayName)
+                highlighted(message.displayName)
                     .font(.hsBodyStrong)
                     .foregroundStyle(Color.hsInk)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 if !message.peerName.isEmpty, !message.peerNumber.isEmpty {
-                    Text(message.peerNumber)
+                    highlighted(message.peerNumber)
                         .font(.hsCaption)
                         .monospacedDigit()
                         .foregroundStyle(Color.hsInk3)
@@ -277,7 +359,7 @@ struct MessageRow: View {
             .frame(width: 108, alignment: .leading)
 
             VStack(alignment: .leading, spacing: HS.s2) {
-                Text(message.body)
+                highlighted(message.body)
                     .font(.hsBody)
                     .foregroundStyle(Color.hsInk2)
                     .textSelection(.enabled)
@@ -306,37 +388,39 @@ struct MessageRow: View {
     }
 }
 
-/// 验证码：等宽数字 + 复制按钮，复制后 1.2 秒内报「已复制」。
+/// 两处入口使用同一个剪贴板所有者，关闭窗口不会撤销计时器。
 struct CopyChip: View {
     let code: String
-
-    @State private var copied = false
-    @State private var reset: DispatchWorkItem?
+    var compact = false
+    @State private var feedback: String?
+    @State private var feedbackID = 0
 
     var body: some View {
-        HStack(spacing: HS.s2) {
-            Text(code)
-                .font(.hsMono)
-                .foregroundStyle(Color.hsAccent)
-            Button {
-                let pb = NSPasteboard.general
-                pb.clearContents()
-                pb.setString(code, forType: .string)
-                copied = true
-                reset?.cancel()
-                let w = DispatchWorkItem { copied = false }
-                reset = w
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: w)
-            } label: {
-                Text(copied ? "已复制" : "复制")
-                    .font(.hsCaption)
-                    .foregroundStyle(Color.hsAccent)
-                    .contentShape(Rectangle())
+        Button {
+            feedback = CodeClipboard.shared.copy(code) ? "已复制" : "复制失败"
+            feedbackID += 1
+        } label: {
+            HStack(spacing: HS.s1) {
+                if !compact { Text(code).font(.hsMono) }
+                Image(systemName: feedback == "已复制" ? "checkmark" : "doc.on.doc")
+                Text(feedback ?? (compact ? "复制验证码" : "复制"))
             }
-            .buttonStyle(.plain)
+            .font(.hsCaption)
+            .foregroundStyle(Color.hsAccent)
+            .padding(.horizontal, HS.s2)
+            .padding(.vertical, 3)
+            .background(RoundedRectangle(cornerRadius: HS.rControl).fill(Color.hsAccentSoft))
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 1)
-        .background(RoundedRectangle(cornerRadius: HS.rControl).fill(Color.hsAccentSoft))
+        .buttonStyle(.plain)
+        .fixedSize()
+        .accessibilityLabel(feedback ?? "复制验证码")
+        .help("仅复制到本机，60 秒后清理，不影响后来复制的内容")
+        .task(id: feedbackID) {
+            guard feedback != nil else { return }
+            try? await Task.sleep(for: .milliseconds(1500))
+            if !Task.isCancelled { feedback = nil }
+        }
+        .onDisappear { feedback = nil }
     }
 }

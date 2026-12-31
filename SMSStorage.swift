@@ -79,12 +79,13 @@ extension Store {
 
     typealias Submit = (String, String, String, @escaping (Bool) -> Void) -> Void
 
-    func deliver(_ batch: [Sms], submit: Submit) {
+    @discardableResult
+    func deliver(_ batch: [Sms], preview: SMSPreview = .codes, submit: Submit) -> Bool {
         guard let inserted = insertFresh(batch) else {
             emit("短信批量入库失败，将在下一轮重试")
-            return
+            return false
         }
-        guard !inserted.isEmpty else { return }
+        guard !inserted.isEmpty else { return true }
         emit("  ★ 新短信 \(inserted.count) 条")
         func post(_ title: String, _ subtitle: String, _ body: String, handles: [String]) {
             submit(title, subtitle, body) { [self] submitted in
@@ -97,10 +98,12 @@ extension Store {
         } else {
             for m in inserted {
                 let sender = m.peerName.isEmpty ? m.peerNumber : m.peerName
-                post(sender, m.peerName.isEmpty ? "" : m.peerNumber,
-                     m.body.isEmpty ? m.subject : m.body, handles: [m.handle])
+                let content = preview.content(sender: sender, subtitle: m.peerName.isEmpty ? "" : m.peerNumber,
+                                              body: m.body.isEmpty ? m.subject : m.body)
+                post(content.title, content.subtitle, content.body, handles: [m.handle])
             }
         }
+        return true
     }
 
     func markSubmitted(_ handle: String) {

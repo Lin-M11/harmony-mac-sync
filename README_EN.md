@@ -8,9 +8,9 @@ Read incoming text messages from a HarmonyOS phone and copy verification codes f
 
 > **Compatibility** · The prerelease targets Apple silicon and macOS 15 or later. SMS was tested on a Huawei Pura 80 Pro running HarmonyOS 7. **Call alerts are experimental** and still need testing on physical devices. Compatibility depends on the Bluetooth services your phone exposes.
 
-## Local v1.3.0 test build
+## Local v1.4.0 SMS test build
 
-The current source adds manual call handling, dialing with confirmation and up to 50 recent calls per device. It does not request audio transfer. Physical device verification is pending. The downloads and screenshots below still refer to the alert-only v1.2.1 prerelease. See the [v1.3 test guide](docs/V1.3.md).
+The current source adds menu bar code copying, preview controls, multi-term search and a verification code filter. By default, messages with verification keywords have their bodies hidden in previews. The app clears codes copied with its buttons after 60 seconds if the clipboard is unchanged. Call monitoring is paused in this build. Existing preferences and history are preserved. See the [v1.4 test guide](docs/V1.4.md). The downloads and screenshots below still refer to v1.2.1.
 
 ## Get started
 

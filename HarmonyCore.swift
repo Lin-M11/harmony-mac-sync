@@ -364,63 +364,34 @@ struct StoredMessage: Identifiable, Hashable {
     var displayName: String { peerName.isEmpty ? peerNumber : peerName }
 
     /// 短信自带的时间戳（手机侧），解析不出来时退回收到时间
-    var sentAt: Date { parseStamp(stamp) ?? receivedAt }
+    let sentAt: Date
 
     /// 正文里认出来的验证码，没有就是 nil
     var verificationCode: String? { firstVerificationCode(in: body) }
 }
 
 /// 手机侧时间戳是 `yyyyMMdd'T'HHmmss` 这种紧凑写法。
+private let stampFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.dateFormat = "yyyyMMdd'T'HHmmss"
+    f.timeZone = .autoupdatingCurrent
+    return f
+}()
+
 func parseStamp(_ raw: String) -> Date? {
     guard raw.count >= 15 else { return nil }
-    let f = DateFormatter()
-    f.dateFormat = "yyyyMMdd'T'HHmmss"
-    f.timeZone = TimeZone.current
-    return f.date(from: String(raw.prefix(15)))
-}
-
-/// 从正文里挑出验证码：4–8 位数字，前后不能紧挨着别的数字。
-/// 优先认「验证码」「校验码」「动态码」这类词附近的数字。
-func firstVerificationCode(in body: String) -> String? {
-    let hints = ["验证码", "校验码", "动态码", "确认码", "口令", "code"]
-    let ns = body as NSString
-    for hint in hints {
-        var searchFrom = 0
-        while searchFrom < ns.length {
-            let r = ns.range(of: hint, options: .caseInsensitive,
-                             range: NSRange(location: searchFrom, length: ns.length - searchFrom))
-            if r.location == NSNotFound { break }
-            let tail = ns.substring(from: r.location + r.length)
-            if let code = firstStandaloneNumber(in: tail) { return code }
-            searchFrom = r.location + r.length
-        }
-    }
-    return nil
-}
-
-private func firstStandaloneNumber(in text: String) -> String? {
-    var digits = ""
-    var started = false
-    for ch in text {
-        if ch.isNumber {
-            digits.append(ch)
-            started = true
-        } else if started {
-            if digits.count >= 4 && digits.count <= 8 { return digits }
-            digits = ""
-            started = false
-        }
-    }
-    if started, digits.count >= 4, digits.count <= 8 { return digits }
-    return nil
+    return stampFormatter.date(from: String(raw.prefix(15)))
 }
 
 final class Store {
     var db: OpaquePointer?
+    let path: String
 
     init?(path: String) {
+        self.path = path
         guard sqlite3_open(path, &db) == SQLITE_OK else {
-            emit("✗ 打不开数据库 \(path)")
+            emit("✗ 打不开短信数据库")
             return nil
         }
         sqlite3_busy_timeout(db, 1500)
@@ -551,21 +522,24 @@ final class Store {
 
     // MARK: 查询（界面用）
 
-    private func messageRow(_ stmt: OpaquePointer?) -> StoredMessage? {
+    private static func messageRow(_ stmt: OpaquePointer?) -> StoredMessage? {
         guard let stmt else { return nil }
         func text(_ i: Int32) -> String {
             guard let c = sqlite3_column_text(stmt, i) else { return "" }
             return String(cString: c)
         }
+        let stamp = text(5)
+        let receivedAt = Date(timeIntervalSince1970: TimeInterval(sqlite3_column_int64(stmt, 6)))
         return StoredMessage(
             id: sqlite3_column_int64(stmt, 0),
             handle: text(1),
             peerNumber: text(2),
             peerName: text(3),
             body: text(4),
-            stamp: text(5),
-            receivedAt: Date(timeIntervalSince1970: TimeInterval(sqlite3_column_int64(stmt, 6))),
-            notified: sqlite3_column_type(stmt, 7) != SQLITE_NULL)
+            stamp: stamp,
+            receivedAt: receivedAt,
+            notified: sqlite3_column_type(stmt, 7) != SQLITE_NULL,
+            sentAt: parseStamp(stamp) ?? receivedAt)
     }
 
     private func runMessages(_ sql: String, _ bind: (OpaquePointer?) -> Void) -> [StoredMessage] {
@@ -575,7 +549,7 @@ final class Store {
         bind(stmt)
         var out: [StoredMessage] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
-            if let m = messageRow(stmt) { out.append(m) }
+            if let m = Self.messageRow(stmt) { out.append(m) }
         }
         return out
     }
@@ -588,26 +562,29 @@ final class Store {
             """) { sqlite3_bind_int64($0, 1, Int64(limit)) }
     }
 
-    /// 按关键字（发件人或正文）与起始时间过滤，按收到时间倒序。关键字为空就是全部。
-    func searchMessages(keyword: String, since: Date?) -> [StoredMessage] {
-        var sql = """
-            SELECT id, handle, peer_number, peer_name, body, stamp, received_at, notified_at
-            FROM message WHERE 1 = 1
-            """
-        let kw = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !kw.isEmpty { sql += " AND (peer_name LIKE ? OR peer_number LIKE ? OR body LIKE ?)" }
-        if since != nil { sql += " AND received_at >= ?" }
-        sql += " ORDER BY received_at DESC, id DESC"
-        return runMessages(sql) { stmt in
-            var i: Int32 = 1
-            if !kw.isEmpty {
-                let like = "%\(kw)%"
-                for _ in 0..<3 {
-                    sqlite3_bind_text(stmt, i, like, -1, SQLITE_TRANSIENT)
-                    i += 1
-                }
+    /// 使用独立的只读连接，避免后台查询与主线程的写入事务交错。
+    static func readHistory(path: String) throws -> [StoredMessage] {
+        var reader: OpaquePointer?
+        defer { sqlite3_close(reader) }
+        guard sqlite3_open_v2(path, &reader, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        sqlite3_busy_timeout(reader, 1500)
+        let sql = "SELECT id, handle, peer_number, peer_name, body, stamp, received_at, notified_at FROM message"
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(reader, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        var records = [StoredMessage]()
+        while true {
+            try Task.checkCancellation()
+            switch sqlite3_step(stmt) {
+            case SQLITE_DONE: return records
+            case SQLITE_ROW:
+                if let record = messageRow(stmt) { records.append(record) }
+            default: throw CocoaError(.fileReadUnknown)
             }
-            if let since { sqlite3_bind_int64(stmt, i, Int64(since.timeIntervalSince1970)) }
         }
     }
 
@@ -1123,9 +1100,23 @@ final class MnsServer: NSObject {
 
 // MARK: - 同步主体
 
+/// 把建链操作与轮询调度分开，离线回归可以模拟设备离开和返回。
+protocol MAPDevice {
+    func isConnected() -> Bool
+    func connectBase(_ delegate: Sync) -> IOReturn
+    func openMAP(_ channel: inout IOBluetoothRFCOMMChannel?, id: UInt8, delegate: Sync) -> IOReturn
+}
+
+extension IOBluetoothDevice: MAPDevice {
+    func connectBase(_ delegate: Sync) -> IOReturn { openConnection(delegate) }
+    func openMAP(_ channel: inout IOBluetoothRFCOMMChannel?, id: UInt8, delegate: Sync) -> IOReturn {
+        openRFCOMMChannelAsync(&channel, withChannelID: id, delegate: delegate)
+    }
+}
+
 final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate, IOBluetoothDeviceAsyncCallbacks {
     let store: Store
-    let device: IOBluetoothDevice
+    let device: MAPDevice
     let channelID: BluetoothRFCOMMChannelID
     let once: Bool
 
@@ -1143,7 +1134,7 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate, IOBluetoothDeviceA
     var listingTriedFallback = false
     var scan = InboxScan()
     private var wideFallback = false
-    var onCoverageWarning: (() -> Void)?
+    private var incompleteScan = false
     var bodyQueue: [Sms] = []                 // 本轮待取正文的新短信
     var bodyIndex = 0
     var bodyVariant = 0                       // 当前用第几种写法
@@ -1154,22 +1145,26 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate, IOBluetoothDeviceA
     var notifSupported: Bool? = nil           // nil = 还没试出来
     var awaiting = false
     var pendingPoll: DispatchWorkItem?
-    var immediatePollPending = false
+    private var immediatePollPending = false
+    private var pendingReconnect: DispatchWorkItem?
+    var preview = SMSPreview.saved
+
+    enum PollResult { case success, incomplete, invalidListing, writeFailed }
 
     // 界面挂上来的钩子
     var onLinkChange: ((Bool) -> Void)?      // 通道开 / 关
-    var onNewMessages: (([Sms]) -> Void)?    // 一批新短信入库之后
-    var onPoll: (() -> Void)?                // 每轮轮询结束
+    var onPoll: ((PollResult) -> Void)?
     private var stopped = false              // 用户主动断开后停在断开态
 
     // 建链这一段的状态。手机离开再回来时，基带是断的，
     // 打开通道的回调可能一直不来；下面这三样就是用来把这种情况收住的。
     private var connectWatchdog: DispatchWorkItem?   // 单次建链的时限
     private var pendingOpen: IOBluetoothRFCOMMChannel?  // 正在等打开回调的那条通道
+    private var awaitingBase = false
     private var connectAttempt = 0           // 建链轮次编号，用来丢掉过期回调
     private var retryStep = 0                // 连续失败次数，决定下一拍等多久
 
-    init(store: Store, device: IOBluetoothDevice, channelID: BluetoothRFCOMMChannelID, once: Bool) {
+    init(store: Store, device: MAPDevice, channelID: BluetoothRFCOMMChannelID, once: Bool) {
         self.store = store
         self.device = device
         self.channelID = channelID
@@ -1188,12 +1183,16 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate, IOBluetoothDeviceA
         connectWatchdog?.cancel()
         connectWatchdog = nil
         connectAttempt += 1
+        token += 1
+        pendingReconnect?.cancel()
+        pendingReconnect = nil
         pendingPoll?.cancel()
         pendingPoll = nil
         immediatePollPending = false
         let old = channel
         channel = nil
         pendingOpen = nil
+        awaitingBase = false
         awaiting = false
         if let old { _ = old.close() }
         phase = .idle
@@ -1201,7 +1200,11 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate, IOBluetoothDeviceA
         onLinkChange?(false)
     }
 
-    func openSession() {
+    private func openSession() {
+        guard !stopped else { return }
+        pendingReconnect?.cancel()
+        pendingReconnect = nil
+        incompleteScan = false
         connectionID = nil
         rxBuffer.removeAll()
         acc = []
@@ -1223,6 +1226,7 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate, IOBluetoothDeviceA
         let old = channel
         channel = nil
         pendingOpen = nil
+        awaitingBase = false
         awaiting = false
         if let old { _ = old.close() }
 
@@ -1247,7 +1251,8 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate, IOBluetoothDeviceA
         }
 
         emit("  基带未连接，先建立 ACL")
-        let rc = device.openConnection(self)
+        awaitingBase = true
+        let rc = device.connectBase(self)
         if rc != kIOReturnSuccess {
             emit("✗ ACL 建链返回码 \(rc)")
             scheduleReconnect()
@@ -1258,7 +1263,7 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate, IOBluetoothDeviceA
     func openRFCOMM(attempt: Int) {
         guard !stopped, attempt == connectAttempt, phase == .connect else { return }
         var ch: IOBluetoothRFCOMMChannel? = nil
-        let rc = device.openRFCOMMChannelAsync(&ch, withChannelID: channelID, delegate: self)
+        let rc = device.openMAP(&ch, id: channelID, delegate: self)
         guard rc == kIOReturnSuccess else {
             emit("✗ 打开通道返回码 \(rc)")
             if let ch { _ = ch.close() }
@@ -1286,8 +1291,9 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate, IOBluetoothDeviceA
 
     // IOBluetoothDeviceAsyncCallbacks：openConnection 的结果落在这里
     func connectionComplete(_ dev: IOBluetoothDevice!, status: IOReturn) {
-        guard !stopped, phase == .connect else { return }
-        guard channel == nil, pendingOpen == nil else { return }   // 上一轮迟到的 ACL 回调，丢掉
+        // 手动重试可能早于旧连接回调。新一轮尚未请求 ACL 时，不能提前打开通道。
+        guard !stopped, phase == .connect, awaitingBase, channel == nil, pendingOpen == nil else { return }
+        awaitingBase = false
         guard status == kIOReturnSuccess else {
             emit("✗ ACL 建链失败 status=\(status)")
             scheduleReconnect()
@@ -1308,6 +1314,7 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate, IOBluetoothDeviceA
             scheduleReconnect()
             return
         }
+        pendingOpen = nil
         connectWatchdog?.cancel()
         connectWatchdog = nil
         var body: [UInt8] = [0x10, 0x00, 0xFF, 0xFF]
@@ -1332,6 +1339,7 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate, IOBluetoothDeviceA
         connectWatchdog?.cancel()
         connectWatchdog = nil
         pendingOpen = nil
+        awaitingBase = false
         awaiting = false
         phase = .idle
         pendingPoll?.cancel()
@@ -1342,10 +1350,13 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate, IOBluetoothDeviceA
         let delay = RETRY_BACKOFF[min(retryStep, RETRY_BACKOFF.count - 1)]
         retryStep += 1
         emit("  \(Int(delay)) 秒后重连（第 \(retryStep) 次）")
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-            guard !self.stopped else { return }
+        let attempt = connectAttempt
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.stopped, self.phase == .idle, attempt == self.connectAttempt else { return }
             self.openSession()
         }
+        pendingReconnect = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     // MARK: 发送
@@ -1378,7 +1389,10 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate, IOBluetoothDeviceA
     func write(_ bytes: [UInt8]) {
         var buf = bytes
         let rc = channel?.writeSync(&buf, length: UInt16(buf.count))
-        if rc != kIOReturnSuccess { emit("  ✗ 写入返回码 \(String(describing: rc))") }
+        if rc != kIOReturnSuccess {
+            emit("  ✗ 写入返回码 \(String(describing: rc))")
+            scheduleReconnect()
+        }
     }
 
     func sendSetPath(_ folder: String) {
@@ -1433,6 +1447,7 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate, IOBluetoothDeviceA
             guard rxBuffer.count >= len else { break }
             let packet = Array(rxBuffer[0..<len])
             rxBuffer.removeFirst(len)
+            guard awaiting, !stopped, phase != .idle, ch === channel else { return }
             handle(packet)
         }
     }
@@ -1458,13 +1473,11 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate, IOBluetoothDeviceA
         if isContinue {
             chunks += 1
             if chunks <= (phase == .listing ? 512 : MAX_CHUNKS) {
-                token += 1
-                armTimeout()
                 sendContinue()
                 return
             }
             emit("  ✗ 分片超限")
-            if phase == .listing { onCoverageWarning?() }
+            if phase == .listing { onPoll?(.incomplete) }
             scheduleReconnect()
             return
         }
@@ -1532,7 +1545,6 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate, IOBluetoothDeviceA
 
         switch phase {
         case .connect:
-            retryStep = 0
             onLinkChange?(true)
             emit("  ✓ 已连接手机")
             if listingParamsSupported == nil { listingParamsSupported = true }
@@ -1585,7 +1597,7 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate, IOBluetoothDeviceA
             emit("  没有可解析的短信列表，保留现有同步状态")
             if scan.offset > 0 { finishScan(incomplete: true); return }
             scan = InboxScan()
-            scheduleNextPoll()
+            scheduleNextPoll(.invalidListing)
             return
         }
 
@@ -1608,8 +1620,9 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate, IOBluetoothDeviceA
         }
 
         if store.state("bootstrap_at") == nil && store.count("seen_handle") == 0 {
-            if !store.bootstrap(msgs) { emit("初始化未完成，将重试") }
-            scheduleNextPoll()
+            let saved = store.bootstrap(msgs)
+            if !saved { emit("初始化未完成，将重试") }
+            scheduleNextPoll(saved ? .success : .writeFailed)
             return
         }
 
@@ -1637,7 +1650,7 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate, IOBluetoothDeviceA
     private func finishScan(incomplete: Bool) {
         if incomplete {
             emit("手机未继续分页，部分历史可能未补齐")
-            onCoverageWarning?()
+            incompleteScan = true
         }
         var fresh = scan.messages
         scan = InboxScan()
@@ -1706,15 +1719,20 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate, IOBluetoothDeviceA
             return
         }
 
-        store.deliver(fresh) { title, subtitle, body, completion in
+        let saved = store.deliver(fresh, preview: preview) { title, subtitle, body, completion in
             Notifier.shared.post(title: title, subtitle: subtitle, body: body, completion: completion)
         }
-        onNewMessages?(fresh)
-        scheduleNextPoll()
+        scheduleNextPoll(saved ? .success : .writeFailed)
     }
 
-    func scheduleNextPoll() {
-        onPoll?()
+    func scheduleNextPoll(_ result: PollResult = .success) {
+        pendingPoll?.cancel()
+        pendingPoll = nil
+        awaiting = false
+        let outcome: PollResult = incompleteScan && result == .success ? .incomplete : result
+        incompleteScan = false
+        if outcome == .success { retryStep = 0 }
+        onPoll?(outcome)
         if once {
             emit("（--once：本轮结束，退出）")
             finish()
@@ -1729,29 +1747,40 @@ final class Sync: NSObject, IOBluetoothRFCOMMChannelDelegate, IOBluetoothDeviceA
         } else {
             emit("  下次轮询 \(Int(pollInterval)) 秒后")
         }
-        let item = DispatchWorkItem {
-            guard !self.stopped, self.phase == .listing else { return }
-            guard self.channel != nil else { self.scheduleReconnect(); return }
-            self.phase = .listing
+        let attempt = connectAttempt
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, !self.stopped, attempt == self.connectAttempt,
+                  !self.awaiting, self.phase == .listing else { return }
+            self.pendingPoll = nil
+            guard self.channel?.isOpen() == true else { self.scheduleReconnect(); return }
             self.sendListing()
         }
         pendingPoll = item
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
-    // 手机推来事件时立刻拉一次，不等下一个轮询周期
-    func pollNow() {
+    // 唤醒与手动刷新可提前结束退避。事件订阅不能绕过重连节拍。
+    func pollNow(resume: Bool = false) {
         guard !stopped, !once else { return }
-        guard channel != nil else { return }
+        if phase == .idle {
+            if resume { openSession() }
+            return
+        }
+        guard let channel else { return }
+        if phase != .connect && !channel.isOpen() {
+            scheduleReconnect()
+            if resume { openSession() }
+            return
+        }
         // 有请求在路上时先记下来，等它跑完立刻补一次，而不是丢掉这次事件
         guard !awaiting, phase == .listing else {
             immediatePollPending = true
-            emit("  [MNS] 事件已到，当前是 \(phase) 阶段，跑完立刻补一次")
+            emit("  收到刷新请求，当前是 \(phase) 阶段，跑完立刻补一次")
             return
         }
         pendingPoll?.cancel()
         pendingPoll = nil
-        emit("  [MNS] 事件触发，立即拉一次列表")
+        emit("  立即刷新收件箱")
         phase = .listing
         sendListing()
     }

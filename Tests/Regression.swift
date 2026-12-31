@@ -3,7 +3,14 @@ import SQLite3
 
 @main
 struct Regression {
-    static func main() throws {
+    @MainActor
+    static func main() async throws {
+        try baseline()
+        try testSMSFeatures()
+        try await testSearch()
+    }
+
+    static func baseline() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
