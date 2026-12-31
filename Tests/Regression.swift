@@ -8,6 +8,8 @@ struct Regression {
         testHFPAlerts()
         testCallCheck()
         testIncomingHistory()
+        testCallDuration()
+        testHistoryContacts()
         try baseline()
         try testSMSFeatures()
         testAppRecovery()

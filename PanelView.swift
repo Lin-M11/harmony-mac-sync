@@ -97,15 +97,7 @@ struct PanelView: View {
                     .accessibilityLabel("短信监听")
             }
             if AppModel.callsAvailable {
-                SettingRow(title: "来电提醒（实验）", hint: model.callHint) {
-                    if model.callState.canRetry {
-                        PanelButton(title: "重试", fillWidth: false) { model.retryAlerts() }
-                    }
-                    HSSwitch(isOn: Binding(get: { model.callMonitoring },
-                                           set: { model.setCallMonitoring($0) }))
-                        .accessibilityLabel("来电提醒")
-                        .help("退出或更换手机后关闭。")
-                }
+                CallOption(monitor: model.calls)
                 if !model.needsSetup {
                     HistoryOption(monitor: model.calls, deviceName: model.deviceName)
                 }
@@ -366,6 +358,25 @@ struct DevicePickerView: View {
     }
 }
 
+private struct CallOption: View {
+    @EnvironmentObject private var model: AppModel
+    @ObservedObject var monitor: CallMonitor
+
+    var body: some View {
+        SettingRow(title: "来电提醒（实验）", hint: monitor.liveStatus ?? model.callHint) {
+            if let since = monitor.activeSince {
+                Text(since, style: .timer).font(.hsMono).fixedSize().foregroundStyle(Color.hsAccent)
+            }
+            if monitor.connection.canRetry {
+                PanelButton(title: "重试", fillWidth: false) { model.retryAlerts() }
+            }
+            HSSwitch(isOn: Binding(get: { model.callMonitoring }, set: model.setCallMonitoring))
+                .accessibilityLabel("来电提醒")
+                .help("退出或更换手机后关闭。")
+        }
+    }
+}
+
 private struct ContactOption: View {
     @ObservedObject var monitor: CallMonitor
     let enabled: Bool
@@ -384,7 +395,9 @@ private struct HistoryOption: View {
     let deviceName: String
 
     var body: some View {
-        let hint = monitor.keepHistory ? "本机保留最近 50 条" : "未开启记录"
+        let missed = monitor.history.filter(\.isMissed).count
+        let summary = missed == 0 ? "本机保留最近 50 条" : "最近 \(monitor.history.count) 条 · \(missed) 未接"
+        let hint = monitor.keepHistory ? summary : "未开启记录"
         SettingRow(title: "来电记录", hint: monitor.historyError.isEmpty ? hint : "保存失败，请查看详情") {
             PanelButton(title: "打开…", fillWidth: false) {
                 dismissMenuBarPanel()

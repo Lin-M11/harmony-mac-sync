@@ -1,4 +1,6 @@
 import AppKit
+import Contacts
+import ContactsUI
 import SwiftUI
 
 /// 闭包捕获展示时的版本，不能在点击时取新版本替代。
@@ -81,16 +83,23 @@ struct PhoneView: View {
     let deviceName: String
     @State private var keyword = ""
     @State private var clear = false
+    @State private var missedOnly = false
+    @State private var selectionIssue = false
     @FocusState private var searching: Bool
 
     var body: some View {
-        let items = monitor.history.filter { $0.matches(keyword) }
+        let items = monitor.history.filter {
+            $0.matches(keyword, missedOnly: missedOnly, name: monitor.historyNames[$0.id])
+        }
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: HS.s3) {
                 HStack {
                     Text("来电记录").font(.hsWindowTitle)
                     Spacer()
-                    Text(monitor.connection.rawValue).font(.hsCaption)
+                    if let since = monitor.activeSince {
+                        Text(since, style: .timer).font(.hsMono).fixedSize().foregroundStyle(Color.hsAccent)
+                    }
+                    Text(monitor.liveStatus ?? monitor.connection.rawValue).font(.hsCaption)
                         .foregroundStyle(monitor.connection == .listening ? Color.hsAccent : Color.hsInk3)
                 }
                 HStack(spacing: HS.s2) {
@@ -101,7 +110,9 @@ struct PhoneView: View {
                     HSSwitch(isOn: Binding(get: { monitor.keepHistory }, set: monitor.setKeepHistory))
                         .accessibilityLabel("保留记录")
                 }
-                Text("仅在开启来电提醒和记录后，保存此手机最近 50 条来电的时间、尾号和结果。关闭记录后保留已有条目。")
+                Text(monitor.useContacts
+                     ? "最近 50 条记录可关联本机联系人。点击人物图标，选择与尾号一致的号码来补全旧记录。"
+                     : "本机保留最近 50 条来电。开启来电提醒后，可在齿轮设置中打开「匹配 Mac 联系人」显示姓名。")
                     .font(.hsCaption).foregroundStyle(Color.hsInk3)
                     .fixedSize(horizontal: false, vertical: true)
                 if !monitor.historyError.isEmpty {
@@ -118,7 +129,7 @@ struct PhoneView: View {
                     Button { searching = true } label: { Image(systemName: "magnifyingglass") }
                         .buttonStyle(.plain).accessibilityLabel("搜索来电")
                         .keyboardShortcut("f", modifiers: .command)
-                    TextField("搜索尾号或结果，如 1234 未接", text: $keyword)
+                    TextField("搜索姓名、尾号或结果", text: $keyword)
                         .textFieldStyle(.plain).focused($searching)
                         .onExitCommand { keyword = ""; searching = false }
                     if !keyword.isEmpty {
@@ -136,8 +147,11 @@ struct PhoneView: View {
             if items.isEmpty {
                 VStack(spacing: HS.s2) {
                     Image(systemName: "phone.arrow.down.left").font(.title)
-                    Text(keyword.isEmpty ? "暂无通话记录" : "没有匹配的记录").font(.hsBodyStrong)
-                    if keyword.isEmpty && !monitor.keepHistory {
+                    Text(!keyword.isEmpty ? "没有匹配的记录" : (missedOnly ? "暂无未接来电" : "暂无通话记录"))
+                        .font(.hsBodyStrong)
+                    if !keyword.isEmpty || missedOnly {
+                        Button("显示全部记录") { missedOnly = false; keyword = "" }
+                    } else if !monitor.keepHistory {
                         Text("打开「保留记录」后，从下一通来电开始记录。").font(.hsCaption)
                     }
                 }.foregroundStyle(Color.hsInk3).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -147,9 +161,33 @@ struct PhoneView: View {
                         ForEach(items) { item in
                             HStack(spacing: HS.s2) {
                                 Text(item.direction).font(.hsCaption).foregroundStyle(Color.hsInk3)
-                                Text(item.suffix.isEmpty ? "未知号码" : "尾号 " + item.suffix)
-                                    .font(.hsBodyStrong).monospacedDigit()
+                                VStack(alignment: .leading, spacing: 2) {
+                                    if let name = monitor.historyNames[item.id] {
+                                        Text(name).font(.hsBodyStrong).lineLimit(1).truncationMode(.middle)
+                                    }
+                                    Text(item.suffix.isEmpty ? "未知号码" : "尾号 " + item.suffix)
+                                        .font(monitor.historyNames[item.id] == nil ? .hsBodyStrong : .hsCaption)
+                                        .monospacedDigit().fixedSize()
+                                        .foregroundStyle(monitor.historyNames[item.id] == nil ? Color.hsInk : Color.hsInk3)
+                                }
+                                if monitor.useContacts && item.suffix.count == 4 {
+                                    if item.contactID != nil {
+                                        Button { monitor.linkContact(nil, to: item.id) } label: {
+                                            Image(systemName: "person.crop.circle.badge.minus")
+                                        }.buttonStyle(.plain).help("解除本条记录的联系人关联")
+                                            .accessibilityLabel("解除关联")
+                                    } else {
+                                        LinkContactButton(suffix: item.suffix) { id in
+                                            if let id {
+                                                monitor.attachSelectedContact(id, to: item.id)
+                                            } else { selectionIssue = true }
+                                        }.frame(width: 20, height: 20)
+                                    }
+                                }
                                 Spacer()
+                                if let duration = item.durationLabel {
+                                    Text(duration).monospacedDigit().foregroundStyle(Color.hsInk3)
+                                }
                                 Text(item.result)
                                     .foregroundStyle(item.outcome == .missed ? Color.hsDanger : Color.hsInk2)
                                 Text(item.started, format: .dateTime.month().day().hour().minute())
@@ -163,6 +201,7 @@ struct PhoneView: View {
             }
             HairLine()
             HStack {
+                Toggle("只看未接", isOn: $missedOnly).toggleStyle(.checkbox).tint(Color.hsAccent)
                 Text("共 \(items.count) 条").foregroundStyle(Color.hsInk3).monospacedDigit()
                 Spacer()
                 Button("清空全部记录…") { clear = true }
@@ -177,6 +216,62 @@ struct PhoneView: View {
         .foregroundStyle(Color.hsInk)
         .frame(minWidth: 440, idealWidth: 480, minHeight: 380, idealHeight: 480)
         .background(Color.hsCanvas)
+        .onAppear { monitor.refreshNames() }
+        .onReceive(NotificationCenter.default.publisher(for: .CNContactStoreDidChange)) { _ in
+            monitor.refreshNames()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            monitor.refreshNames()
+        }
+        .alert("所选号码尾号不符", isPresented: $selectionIssue) {
+            Button("好", role: .cancel) {}
+        } message: { Text("请确认是这通来电的联系人，再选择相应的电话号码。") }
+    }
+}
+
+/// 旧记录只有尾号。由用户明确选择一条号码，只关联当前这一条记录。
+private struct LinkContactButton: NSViewRepresentable {
+    let suffix: String
+    let pick: (String?) -> Void
+
+    final class Coordinator: NSObject, CNContactPickerDelegate {
+        let picker = CNContactPicker()
+        let owner: LinkContactButton
+
+        init(_ owner: LinkContactButton) {
+            self.owner = owner
+            super.init()
+            picker.delegate = self
+            picker.displayedKeys = [CNContactPhoneNumbersKey]
+        }
+
+        @objc func show(_ button: NSButton) {
+            picker.showRelative(to: button.bounds, of: button, preferredEdge: .maxY)
+        }
+
+        func contactPicker(_ picker: CNContactPicker, didSelect contactProperty: CNContactProperty) {
+            guard let phone = contactProperty.value as? CNPhoneNumber,
+                  CallerContacts.key(phone.stringValue)?.hasSuffix(owner.suffix) == true else {
+                owner.pick(nil)
+                return
+            }
+            owner.pick(contactProperty.contact.identifier)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeNSView(context: Context) -> NSButton {
+        let symbol = NSImage(systemSymbolName: "person.crop.circle.badge.plus", accessibilityDescription: "关联联系人")!
+        let button = NSButton(image: symbol, target: context.coordinator, action: #selector(Coordinator.show(_:)))
+        button.isBordered = false
+        button.contentTintColor = .secondaryLabelColor
+        button.toolTip = "为这条记录选择联系人号码"
+        return button
+    }
+    func updateNSView(_ button: NSButton, context: Context) {}
+    static func dismantleNSView(_ button: NSButton, coordinator: Coordinator) {
+        coordinator.picker.close()
+        coordinator.picker.delegate = nil
     }
 }
 

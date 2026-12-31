@@ -35,7 +35,7 @@ let LOG_PATH = DB_DIR + "/sync.log"
 // 日志：进程内只开一次，先清空再追加。
 // 每写一行就重写整份文件在长跑里会越来越慢，追加才跟得上。
 private var logFile: FileHandle? = {
-    #if REGRESSION
+    #if REGRESSION || HFP_PROBE
     return nil
     #else
     try? FileManager.default.createDirectory(atPath: DB_DIR, withIntermediateDirectories: true,

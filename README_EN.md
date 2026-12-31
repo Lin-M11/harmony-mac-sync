@@ -8,7 +8,11 @@ Read incoming text messages from a HarmonyOS phone and copy verification codes f
 
 > **Compatibility** · The prerelease targets Apple silicon and macOS 15 or later. SMS was tested on a Huawei Pura 80 Pro running HarmonyOS 7. **Call alerts are experimental** and still need testing on physical devices. Compatibility depends on the Bluetooth services your phone exposes.
 
-## v1.5.0 test branch
+## v1.5.2 test branch
+
+[Call history](docs/V1.5.2.md) can display names from authorized Mac contacts. Older records can be linked manually. History stores a local contact identifier and the last four digits.
+
+[Live call status, timing and missed-call filtering](docs/V1.5.1.md) are available in the experimental build. Durations are saved only for calls observed from answer through hang-up with history enabled.
 
 [See the new interface and test checklist](docs/V1.5.md). The default build adds Mac-only unread flags, pinned senders and a ⇧⌘C shortcut for the latest matching code from the last five minutes. The gear opens settings. Sleep and wake preserve monitoring preferences.
 

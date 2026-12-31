@@ -22,11 +22,11 @@ APP_FRAMEWORKS=(-framework IOBluetooth -framework SwiftUI -framework AppKit
 DISPLAY_NAME="鸿蒙短信同步"
 DESC="用于连接已配对的手机，在 Mac 上同步和提醒新短信"
 
-VERSION=1.5.0
-BUILD=19
+VERSION=1.5.2
+BUILD=23
 if [[ "${HFP_ALERTS:-0}" == 1 ]]; then
   APP_FRAMEWORKS+=(-D HFP_ALERTS)
-  BUILD=20
+  BUILD=24
   DESC="用于连接已配对的手机，同步短信，并在手动开启后提醒来电与按确认拒接"
 fi
 

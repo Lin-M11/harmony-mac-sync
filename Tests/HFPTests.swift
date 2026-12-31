@@ -33,12 +33,18 @@ func testHFPAlerts() {
     precondition(feed("+CIEV: 2,1\rRING\r\n+CLIP: \"123456789\"").isEmpty)
     precondition(feed("+CIEV: 2,0") == [.end] && stream.idle)
     precondition(feed("+CIEV: 1,1") == [.active] && !stream.idle)
-    precondition(feed("+CIEV: 1,0").isEmpty && stream.idle)
+    precondition(feed("+CIEV: 1,0") == [.inactive] && stream.idle)
     precondition(feed("+CIEV: 7,1") == [.unsafe] && !stream.idle)
     precondition(feed("+CIEV: 7,0").isEmpty && stream.idle)
     precondition(feed("+CIEV: 2,2\r+CIEV: 2,3\r+CIEV: 2,0") == [.outgoing, .outgoing])
-    precondition(feed("+CIEV: 2,1\r+CIEV: 1,1\r+CIEV: 2,0\r+CIEV: 1,0") == [.ring,.end,.active])
-    precondition(feed("+CIEV: 2,1\r+CIEV: 2,0\r+CIEV: 1,1\r+CIEV: 1,0") == [.ring,.end,.active])
+    precondition(feed("+CIEV: 2,1\r+CIEV: 1,1\r+CIEV: 2,0\r+CIEV: 1,0") == [.ring,.end,.active,.inactive])
+    precondition(feed("+CIEV: 2,1\r+CIEV: 2,0\r+CIEV: 1,1\r+CIEV: 1,0") == [.ring,.end,.active,.inactive])
+    precondition(feed("+CIEV: 2,1\r+CIEV: 1,1\r+CIEV: 1,0\r+CIEV: 2,0") == [.ring,.end,.active,.inactive])
+    precondition(feed("+CIEV: 1,0").isEmpty && stream.idle)
+    var busy = HFPIndicators()
+    let ongoing = transcript.replacingOccurrences(of: "+CIND: 0,0,", with: "+CIND: 1,0,")
+    precondition(busy.feed(Array(ongoing.utf8)) == expected + [.alreadyActive])
+    precondition(busy.feed(Array("+CIEV: 1,0\r".utf8)) == [.inactive])
     precondition(feed("+CIEV: 0,1\r+CIEV: 8,1\r+CIEV: bad,2,1").isEmpty)
     precondition(feed("+CIEV: 2,1\rNO CARRIER") == [.ring,.end])
     print("通过：按字节分包、合并回调、来电去重、挂断与手机接听收起、去电不提醒")
@@ -138,6 +144,7 @@ func testIncomingHistory() {
     ring()
     monitor.simulateAlert(.end)
     monitor.simulateAlert(.active)
+    monitor.simulateAlert(.inactive)
     precondition(monitor.history.isEmpty && a.state("calls_v1") == nil)
     monitor.setKeepHistory(true)
     ring()
@@ -150,6 +157,7 @@ func testIncomingHistory() {
     monitor.simulateAlert(.end)
     precondition(!monitor.call.visible)
     monitor.simulateAlert(.active)
+    monitor.simulateAlert(.inactive)
     precondition(monitor.history.count == 2 && monitor.history.first?.result == "已接通")
     ring()
     monitor.simulateAlert(.declineSent)
@@ -172,6 +180,7 @@ func testIncomingHistory() {
     precondition(!monitor.confirming && monitor.callerTicket == nil && monitor.call.label == "手机来电")
     monitor.simulateAlert(.end)
     monitor.simulateAlert(.active)
+    monitor.simulateAlert(.inactive)
     precondition(monitor.history[0].result == "多路或状态不明")
     print("通过：记录默认关闭、忽略、连续来电、乱序接听、拒接确认、记录搜索与完整号码不落库")
 
@@ -198,6 +207,7 @@ func testIncomingHistory() {
     monitor.setKeepHistory(false)
     monitor.simulateAlert(.end)
     monitor.simulateAlert(.active)
+    monitor.simulateAlert(.inactive)
     precondition(monitor.history.first?.result == "监听中断")
     monitor.stop()
     monitor.prepareForSleep()
@@ -214,4 +224,114 @@ func testIncomingHistory() {
     monitor.useStore(b)
     precondition(monitor.keepHistory && monitor.history.isEmpty)
     print("通过：休眠中断、唤醒去重、手动关闭不重连、按手机保存偏好与清空记录")
+}
+
+func testCallDuration() {
+    let db = Store(path: ":memory:")!
+    let monitor = CallMonitor()
+    monitor.useStore(db)
+    monitor.setKeepHistory(true)
+    monitor.simulateAlert(.ready)
+    func answer(_ start: TimeInterval) {
+        monitor.simulateAlert(.ring)
+        precondition(monitor.liveStatus == "手机正在响铃")
+        monitor.ignore(revision: monitor.control.revision)
+        precondition(monitor.liveStatus == "响铃中 · 提醒已忽略")
+        monitor.simulateAlert(.end)
+        monitor.simulateAlert(.active, uptime: start)
+        precondition(monitor.isTalking && monitor.activeSince != nil && monitor.liveStatus == "通话中")
+    }
+    answer(1)
+    precondition(db.recentCalls.count == 1 && db.recentCalls[0].talkSeconds == nil)
+    let initial = db.recentCalls[0]
+    precondition(initial.outcome == .answered && !initial.matches("", missedOnly: true))
+    precondition(!db.state("calls_v1")!.contains("talkSeconds"))
+    monitor.simulateAlert(.active, uptime: 30)
+    monitor.simulateAlert(.inactive, uptime: 69.8)
+    monitor.simulateAlert(.inactive, uptime: 99)
+    let result = db.recentCalls[0]
+    precondition(result.id == initial.id && result.talkSeconds == 68 && result.durationLabel == "1:08")
+    precondition(!monitor.isTalking && monitor.liveStatus == nil && monitor.history.count == 1)
+    var missed = LocalCall(phase: .incoming)
+    missed.outcome = .missed
+    precondition(missed.matches("未接", missedOnly: true) && !missed.matches("已接", missedOnly: true))
+    var other = LocalCall(phase: .outgoing)
+    other.outcome = .missed
+    precondition(!other.matches("", missedOnly: true))
+    print("通过：旧记录兼容、响铃到挂断的计时、重复信令去重与未接筛选")
+
+    monitor.simulateAlert(.alreadyActive)
+    precondition(monitor.isTalking && monitor.activeSince == nil)
+    monitor.simulateAlert(.inactive, uptime: 101)
+    precondition(monitor.history.count == 1 && monitor.history[0].talkSeconds == 68)
+    answer(108)
+    monitor.setKeepHistory(false)
+    monitor.setKeepHistory(true)
+    monitor.simulateAlert(.inactive, uptime: 120)
+    precondition(db.recentCalls[0].talkSeconds == nil)
+    answer(122)
+    monitor.simulateAlert(.unsafe)
+    monitor.simulateAlert(.inactive, uptime: 132)
+    precondition(db.recentCalls[0].talkSeconds == nil)
+    answer(140)
+    monitor.clearHistory()
+    monitor.simulateAlert(.inactive, uptime: 170)
+    precondition(db.recentCalls.isEmpty)
+    answer(180)
+    monitor.prepareForSleep()
+    precondition(!monitor.isTalking && monitor.liveStatus == nil)
+    monitor.simulateAlert(.inactive, uptime: 182)
+    precondition(db.recentCalls.count == 1 && db.recentCalls[0].talkSeconds == nil)
+    monitor.stop()
+    print("通过：中途加入不计时，多路、休眠、清空及关闭记录后不回写时长")
+}
+
+func testHistoryContacts() {
+    let db = Store(path: ":memory:")!
+    let monitor = CallMonitor()
+    monitor.useStore(db)
+    monitor.setKeepHistory(true)
+    monitor.simulateAlert(.ready)
+    let incoming = IncomingIdentity("+CLCC: 1,1,4,0,0,\"13800001234\",129")!
+    let contact = CNMutableContact()
+    contact.givenName = "示例甲"
+    contact.phoneNumbers = [CNLabeledValue(label: nil, value: CNPhoneNumber(stringValue: incoming.number))]
+    let match = CallerContacts.match(contact)!
+    func ring() {
+        monitor.simulateAlert(.ring)
+        monitor.simulateIdentity(incoming)
+    }
+    ring()
+    monitor.simulateMatch(match)
+    monitor.simulateAlert(.end)
+    monitor.simulateAlert(.active, uptime: 10)
+    monitor.simulateAlert(.inactive, uptime: 17)
+    let old = db.recentCalls[0]
+    precondition(old.contactID == contact.identifier && old.talkSeconds == 7)
+    precondition(monitor.historyNames[old.id] == match.name)
+    precondition(old.matches("示例 1234", name: match.name))
+    precondition(!db.state("calls_v1")!.contains(match.name) && !db.state("calls_v1")!.contains(incoming.number))
+    monitor.setContacts(false)
+    precondition(monitor.historyNames.isEmpty && !old.matches("示例"))
+    contact.givenName = "改名乙"
+    let renamed = CallerContacts.resolvedNames(for: db.recentCalls, contacts: [contact])
+    precondition(renamed[old.id]?.contains("改名乙") == true)
+    contact.phoneNumbers = []
+    precondition(CallerContacts.resolvedNames(for: db.recentCalls, contacts: [contact]).isEmpty)
+    print("通过：来电姓名、组合搜索与时长共存，姓名和完整号码不写入记录，关闭授权后隐藏")
+
+    ring()
+    monitor.simulateAlert(.end)
+    monitor.simulateAlert(.active, uptime: 20)
+    monitor.simulateAlert(.inactive, uptime: 24)
+    let recent = db.recentCalls[0]
+    precondition(recent.contactID == nil && recent.suffix == old.suffix)
+    monitor.simulateMatch(match, record: recent.id)
+    precondition(db.recentCalls[0].contactID == match.id && db.recentCalls[0].talkSeconds == 4)
+    monitor.linkContact(nil, to: old.id)
+    precondition(db.recentCalls[1].contactID == nil && db.recentCalls[0].contactID == match.id)
+    monitor.clearHistory()
+    monitor.simulateMatch(match, record: old.id)
+    precondition(db.recentCalls.isEmpty && monitor.historyNames.isEmpty)
+    print("通过：迟到的联系人按记录关联，同尾号不自动关联，单条解除和清空保护")
 }

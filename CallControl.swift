@@ -76,6 +76,19 @@ struct LocalCall: Identifiable, Codable {
     let direction: String
     private(set) var suffix: String
     var result: String
+    /// 旧条目以及未完整观察到接通和挂断的通话都不补算时长。
+    var talkSeconds: Int?
+    // 只保留本机通讯录的引用。姓名由当前授权的通讯录提供。
+    var contactID: String?
+
+    var durationLabel: String? {
+        guard outcome == .answered, let seconds = talkSeconds, seconds >= 0 else { return nil }
+        if seconds < 60 { return "\(seconds) 秒" }
+        let minutes = seconds / 60
+        return String(format: "%d:%02d", minutes, seconds % 60)
+    }
+
+    var isMissed: Bool { direction == "来电" && outcome == .missed }
 
     // 旧记录保留原始文本。新来电用枚举判断结果，避免把显示文案写进状态转换。
     enum Outcome: String {
@@ -99,9 +112,10 @@ struct LocalCall: Identifiable, Codable {
         mask(number)
     }
 
-    func matches(_ search: String) -> Bool {
-        search.split(whereSeparator: \.isWhitespace).allSatisfy { term in
-            [direction, result, suffix.isEmpty ? "未知号码" : "尾号" + suffix].contains {
+    func matches(_ search: String, missedOnly: Bool = false, name: String? = nil) -> Bool {
+        if missedOnly && !isMissed { return false }
+        return search.split(whereSeparator: \.isWhitespace).allSatisfy { term in
+            [name ?? "", direction, result, suffix.isEmpty ? "未知号码" : "尾号" + suffix].contains {
                 $0.localizedCaseInsensitiveContains(String(term))
             }
         }

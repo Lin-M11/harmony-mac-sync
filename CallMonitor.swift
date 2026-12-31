@@ -71,6 +71,16 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
     @Published private(set) var keepHistory = false
     @Published private(set) var historyError = ""
     @Published private(set) var activeSince: Date?
+    @Published private(set) var joinedOngoingCall = false
+    private var timedRecord: (id: UUID, uptime: TimeInterval)?
+    var isTalking: Bool { joinedOngoingCall || activeSince != nil }
+
+    var liveStatus: String? {
+        guard connection == .listening else { return nil }
+        if call.ringing { return call.ignored ? "响铃中 · 提醒已忽略" : "手机正在响铃" }
+        if isTalking { return "通话中" }
+        return nil
+    }
     @Published private(set) var actionCoolingDown = false
     private var current: LocalCall?
     private var outgoingSuffix: String?
@@ -80,6 +90,9 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
     @Published private(set) var callerTicket: UUID?
     @Published private(set) var callerName: String?
     @Published private(set) var useContacts = false
+    @Published private(set) var historyNames: [UUID: String] = [:]
+    private var namesRevision = UUID()
+    private var recordingRevision = UUID()
     @Published private(set) var contactsDenied = false
     @Published private(set) var confirming = false
     private var permissionID = UUID()
@@ -89,6 +102,9 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
         permissionID = UUID()
         let id = permissionID
         callerName = nil
+        current?.contactID = nil
+        historyNames = [:]
+        namesRevision = UUID()
         useContacts = false
         contactsDenied = false
         guard enabled else { return }
@@ -97,7 +113,41 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
                 guard let self, self.permissionID == id else { return }
                 self.useContacts = granted
                 self.contactsDenied = !granted
+                if granted { self.refreshNames() }
             }
+        }
+    }
+
+    func refreshNames() {
+        guard useContacts else { return }
+        let revision = UUID()
+        namesRevision = revision
+        CallerContacts.resolve(history) { [weak self] names in
+            guard let self, self.useContacts, self.namesRevision == revision else { return }
+            var visible = names
+            if let id = self.current?.id { visible[id] = self.historyNames[id] }
+            self.historyNames = visible
+        }
+    }
+
+    func attachSelectedContact(_ contactID: String, to id: UUID) {
+        guard useContacts, let index = history.firstIndex(where: { $0.id == id }),
+              history[index].contactID == nil, !contactID.isEmpty else { return }
+        var updated = history
+        updated[index].contactID = contactID
+        saveHistory(updated)
+        refreshNames()
+    }
+
+    func linkContact(_ match: CallerContacts.Match?, to id: UUID) {
+        guard useContacts, let index = history.firstIndex(where: { $0.id == id }),
+              history[index].suffix.count == 4 else { return }
+        var updated = history
+        updated[index].contactID = match?.id
+        saveHistory(updated)
+        if history[index].contactID == match?.id {
+            namesRevision = UUID()
+            historyNames[id] = match?.name
         }
     }
 
@@ -130,6 +180,10 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
         settling?.cancel()
         settling = nil
         current = nil
+        timedRecord = nil
+        recordingRevision = UUID()
+        namesRevision = UUID()
+        historyNames = [:]
         self.store = store
         historyError = ""
         history = store?.recentCalls ?? []
@@ -140,6 +194,8 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
         if !enabled {
             // 保存偏好失败时也先在本次会话中停止记录。
             keepHistory = false
+            recordingRevision = UUID()
+            timedRecord = nil
             settling?.cancel()
             settling = nil
             current = nil
@@ -158,6 +214,15 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
             return
         }
         history = []
+        historyNames = [:]
+        namesRevision = UUID()
+        recordingRevision = UUID()
+        timedRecord = nil
+        if settling != nil {
+            settling?.cancel()
+            settling = nil
+            current = nil
+        }
         historyError = ""
     }
 
@@ -212,6 +277,8 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
         timer = nil
         settling?.cancel()
         settling = nil
+        timedRecord = nil
+        joinedOngoingCall = false
         finishRecord(interrupted: true)
         outgoingSuffix = nil
         control.update(.offline)
@@ -303,16 +370,31 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
         #endif
         if useContacts {
             let permission = permissionID
-            CallerContacts.lookup(identity.number) { [weak self] name in
-                guard let self, self.useContacts, self.permissionID == permission,
-                      self.callerTicket == ticket else { return }
-                self.callerName = name
+            let record = current?.id
+            let revision = recordingRevision
+            CallerContacts.lookup(identity.number) { [weak self] match in
+                guard let self, self.useContacts, self.permissionID == permission, let match else { return }
+                if self.callerTicket == ticket { self.callerName = match.name }
+                guard self.recordingRevision == revision, let record else { return }
+                self.applyMatch(match, record: record)
             }
         }
     }
 
+    // 响铃很短时，查到联系人前可能已落库。按记录 ID 更新，不能用当前来电替代。
+    private func applyMatch(_ match: CallerContacts.Match, record: UUID) {
+        guard useContacts && keepHistory else { return }
+        if current?.id == record, current?.outcome != .ambiguous {
+            current?.contactID = match.id
+            namesRevision = UUID()
+            historyNames[record] = match.name
+        } else if history.contains(where: { $0.id == record && $0.contactID == nil && $0.outcome != .ambiguous }) {
+            linkContact(match, to: record)
+        }
+    }
+
     /// 只记录本次连接实际观察到的入站响铃，不据此开放旧版的接听、拨号或挂断。
-    private func handleAlert(_ event: HFPIndicators.Event) {
+    private func handleAlert(_ event: HFPIndicators.Event, uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         switch event {
         case .ready:
             timer?.cancel()
@@ -340,15 +422,31 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
             settling = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
         case .active:
-            if current?.outcome != .ambiguous { current?.outcome = .answered }
+            guard !isTalking else { return }
+            if current?.outcome != .ambiguous {
+                current?.outcome = .answered
+                if let current { timedRecord = (current.id, uptime) }
+            }
             finishRecord(interrupted: false)
+            activeSince = Date()
+        case .alreadyActive:
+            // 连接时手机已经在通话，无法知道开始时间，也不凭空补一条历史。
+            joinedOngoingCall = true
+        case .inactive:
+            activeSince = nil
+            joinedOngoingCall = false
+            completeDuration(at: uptime)
         case .outgoing:
-            finishRecord(interrupted: false)
+            timedRecord = nil
+            if !isTalking { finishRecord(interrupted: false) }
         case .declineSent:
             current?.outcome = .unconfirmed
         case .declineAccepted:
             if current?.outcome == .unconfirmed { current?.outcome = .declined }
         case .unsafe:
+            if let id = current?.id { historyNames[id] = nil }
+            current?.contactID = nil
+            timedRecord = nil
             clearIdentity()
             call.hideNumber()
             current?.outcome = .ambiguous
@@ -358,8 +456,23 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
         }
     }
 
+    private func completeDuration(at now: TimeInterval) {
+        defer { timedRecord = nil }
+        guard keepHistory, let timed = timedRecord, now >= timed.uptime,
+              let index = history.firstIndex(where: { $0.id == timed.id && $0.outcome == .answered }) else { return }
+        var updated = history
+        updated[index].talkSeconds = Int(now - timed.uptime)
+        saveHistory(updated)
+    }
+
     #if REGRESSION
-    func simulateAlert(_ event: HFPIndicators.Event) { handleAlert(event) }
+    func simulateAlert(_ event: HFPIndicators.Event, uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        handleAlert(event, uptime: uptime)
+    }
+    func simulateMatch(_ match: CallerContacts.Match, record: UUID? = nil) {
+        useContacts = true
+        if let id = record ?? current?.id { applyMatch(match, record: id) }
+    }
     func simulateIdentity(_ caller: IncomingIdentity) { identify(UUID(), caller) }
     #endif
     #endif
@@ -516,12 +629,16 @@ final class CallMonitor: NSObject, ObservableObject, IOBluetoothHandsFreeDeviceD
         guard var record = current else { return }
         current = nil
         if interrupted { record.outcome = .interrupted }
-        let updated = Array(([record] + history).prefix(50))
+        saveHistory(Array(([record] + history).prefix(50)))
+    }
+
+    private func saveHistory(_ updated: [LocalCall]) {
         guard store?.saveCalls(updated) == true else {
             historyError = "来电记录保存失败。"
             return
         }
         history = updated
+        historyNames = historyNames.filter { id, _ in updated.contains(where: { $0.id == id }) }
         historyError = ""
     }
 

@@ -124,14 +124,52 @@ enum CallerContacts {
         return matches.count == 1 ? matches[0] : nil
     }
 
-    static func lookup(_ phone: String, completion: @escaping (String?) -> Void) {
+    struct Match {
+        let id: String
+        let name: String
+    }
+
+    private static var keys: [CNKeyDescriptor] {
+        [CNContactIdentifierKey as CNKeyDescriptor, CNContactPhoneNumbersKey as CNKeyDescriptor,
+         CNContactFormatter.descriptorForRequiredKeys(for: .fullName)]
+    }
+
+    static func match(_ contact: CNContact) -> Match? {
+        guard !contact.identifier.isEmpty,
+              let name = CNContactFormatter.string(from: contact, style: .fullName),
+              !name.isEmpty else { return nil }
+        return Match(id: contact.identifier, name: name)
+    }
+
+    static func lookup(_ phone: String, completion: @escaping (Match?) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             let predicate = CNContact.predicateForContacts(matching: CNPhoneNumber(stringValue: phone))
-            let keys: [CNKeyDescriptor] = [CNContactPhoneNumbersKey as CNKeyDescriptor,
-                CNContactFormatter.descriptorForRequiredKeys(for: .fullName)]
             let contacts = (try? CNContactStore().unifiedContacts(matching: predicate, keysToFetch: keys)) ?? []
-            let name = uniqueMatch(phone, in: contacts).flatMap { CNContactFormatter.string(from: $0, style: .fullName) }
-            DispatchQueue.main.async { completion(name) }
+            let found = uniqueMatch(phone, in: contacts).flatMap(match)
+            DispatchQueue.main.async { completion(found) }
         }
+    }
+
+    // 只查询已关联的联系人，不用尾号搜索整个通讯录。
+    static func resolve(_ rows: [LocalCall], completion: @escaping ([UUID: String]) -> Void) {
+        let ids = Set(rows.compactMap(\.contactID))
+        guard !ids.isEmpty else { completion([:]); return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let query = CNContact.predicateForContacts(withIdentifiers: Array(ids))
+            let contacts = (try? CNContactStore().unifiedContacts(matching: query, keysToFetch: keys)) ?? []
+            let names = resolvedNames(for: rows, contacts: contacts)
+            DispatchQueue.main.async { completion(names) }
+        }
+    }
+
+    static func resolvedNames(for rows: [LocalCall], contacts: [CNContact]) -> [UUID: String] {
+        var names = [UUID: String]()
+        for row in rows where row.suffix.count == 4 {
+            guard let id = row.contactID, let contact = contacts.first(where: { $0.identifier == id }),
+                  contact.phoneNumbers.contains(where: { key($0.value.stringValue)?.hasSuffix(row.suffix) == true })
+            else { continue }
+            names[row.id] = match(contact)?.name
+        }
+        return names
     }
 }

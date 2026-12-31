@@ -36,7 +36,7 @@ struct HFPIndicators {
     }
     enum Event: Equatable {
         case send(Command), ready, ring, end, failed, response(String), unsafe
-        case active, outgoing, declineSent, declineAccepted
+        case active, alreadyActive, inactive, outgoing, declineSent, declineAccepted
     }
 
     private var pending: Command? = .features
@@ -90,7 +90,11 @@ struct HFPIndicators {
                 guard pair[1] <= 1 else { return [.unsafe] }
                 let previouslyActive = active
                 active = pair[1] == 1
-                if pending == nil && active && !previouslyActive { return update() + [.active] }
+                if pending == nil && active != previouslyActive {
+                    // 接通后若手机还未清除上一通的 callsetup，不让挂断触发第二次响铃。
+                    if active && ringing { setup = 0 }
+                    return active ? update() + [.active] : [.inactive] + update()
+                }
             case "callheld":
                 held = pair[1] != 0
                 if held { return [.unsafe] }
@@ -120,7 +124,7 @@ struct HFPIndicators {
             case .subscribe: pending = nil
             }
             if let pending { return [.send(pending)] }
-            return [.ready] + update()
+            return [.ready] + (active ? [.alreadyActive] : update())
         }
         switch command {
         case .features where line.hasPrefix("+BRSF:"):
@@ -260,7 +264,8 @@ final class HFPAlertSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
             if event == .end && check.waitingForReply { watchReply(after: 1) }
             onIdentity?(check.ticket, nil)
             onEvent?(event)
-        case .ready, .active, .outgoing, .declineSent, .declineAccepted: onEvent?(event)
+        case .ready, .active, .alreadyActive, .inactive, .outgoing, .declineSent, .declineAccepted:
+            onEvent?(event)
         }
     }
 
